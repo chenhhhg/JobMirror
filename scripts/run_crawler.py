@@ -144,8 +144,8 @@ def main():
     print("=" * 60)
 
     # 先跑前程无忧（主入口，数据量大）
-    wuyou_path = run_wuyou()
-    # wuyou_path = []
+    # wuyou_path = run_wuyou()
+    wuyou_path = []
 
     # 再跑 BOSS 直聘（备选，补充数据）
     zhipin_path = run_zhipin()

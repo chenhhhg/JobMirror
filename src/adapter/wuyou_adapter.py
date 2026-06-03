@@ -1,10 +1,9 @@
 """前程无忧数据适配器：将原始 dict 转换为 StandardJob"""
 
+from typing import List, Callable
+
 from src.adapter.models import StandardJob
-from src.adapter.base import BaseAdapter
-from typing import List, Optional, Callable, Any
-from datetime import datetime
-from dataclasses import dataclass, field, asdict
+
 
 class WuyouAdapter:
     """前程无忧适配器：将解析后的字典转为 StandardJob"""
@@ -92,25 +91,3 @@ class WuyouAdapter:
                         return [s.strip() for s in val.split(",") if s.strip()]
                     return [val.strip()]
         return []
-#
-# def _resolve_field(data: dict):
-#     """返回一个函数，按优先级尝试多个 key 取值"""
-#     def getter(*keys):
-#         for k in keys:
-#             val = data.get(k)
-#             if val is not None and val != "":
-#                 return str(val) if not isinstance(val, (list, dict)) else val
-#         return ""
-#     return getter
-#
-#
-# def _resolve_skills(data: dict) -> list:
-#     """从多种可能的 key 中提取技能列表"""
-#     for key in ("skills", "tags", "skillLabel", "skillLabels", "skillNames", "skillTag", "skillTags", "skills_raw"):
-#         val = data.get(key)
-#         if val:
-#             if isinstance(val, list):
-#                 return [str(s) for s in val if s]
-#             if isinstance(val, str):
-#                 return [s.strip() for s in val.split(";") if s.strip()]
-#     return []

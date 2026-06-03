@@ -84,15 +84,16 @@ class CleaningPipeline:
         output_path = os.path.join(output_dir, "cleaned_data.parquet")
         df.to_parquet(output_path, index=False)
 
-        # 同时分区存储：按城市+行业
-        partitioned_dir = os.path.join(output_dir, "partitioned")
-        df.to_parquet(partitioned_dir, partition_cols=["city", "industry"])
+        if not df.empty:
+            partitioned_dir = os.path.join(output_dir, "partitioned")
+            df.to_parquet(partitioned_dir, partition_cols=["city", "industry"])
 
         print(f"\n=== 清洗完成 ===")
         print(f"  输入: {initial_count} 条")
         print(f"  输出: {len(df)} 条（移除 {initial_count - len(df)} 条）")
         print(f"  Parquet: {output_path}")
-        print(f"  分区存储: {partitioned_dir}")
+        if not df.empty:
+            print(f"  分区存储: {partitioned_dir}")
         print(f"  缺失率: {self._missing_rate(df):.2f}%")
 
         return df

@@ -35,6 +35,8 @@ NEXT_PAGE_SELECTORS = [
     "button:has-text('下一页')",
 ]
 
+WAIT_TIME = 1000 # 1s
+
 
 class WuyouCrawler(BaseCrawler):
     """前程无忧爬虫"""
@@ -73,7 +75,7 @@ class WuyouCrawler(BaseCrawler):
             ))
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_timeout(500)
+                page.wait_for_timeout(WAIT_TIME)
             except Exception as e:
                 self.log(f"  ⚠ 异常: {e}", level="warning")
             browser.close()
@@ -117,7 +119,7 @@ class WuyouCrawler(BaseCrawler):
             self.log(f"  [1/{max_pages}] 导航至: {url}")
             try:
                 pw_page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                pw_page.wait_for_timeout(800)
+                pw_page.wait_for_timeout(WAIT_TIME)
                 self.log(f"  [1/{max_pages}] 响应 → 累计 {len(all_jobs)} 条")
             except Exception as e:
                 self.log(f"  [1/{max_pages}] ⚠ 加载异常: {e}", level="warning")
@@ -146,7 +148,7 @@ class WuyouCrawler(BaseCrawler):
                 try:
                     next_btn.click()
 
-                    pw_page.wait_for_timeout(800)
+                    pw_page.wait_for_timeout(WAIT_TIME)
 
                     if len(all_jobs) == prev_count:
                         self.log(f"  [{page_num}/{max_pages}] ⏹️ 无新数据，可能已到最后一页")

@@ -5,6 +5,7 @@
   python scripts/run_crawler.py --source all             # 爬全部来源
   python scripts/run_crawler.py --workers 5              # 5 个城市并发
   python scripts/run_crawler.py --cities 北京 上海 深圳   # 仅指定城市
+  python scripts/run_crawler.py --force                  # 强制重新爬取（不跳过已有文件）
   python scripts/run_crawler.py --merge-only             # 仅合并已有碎片文件
   python scripts/run_crawler.py --no-merge               # 只爬不合并
 """
@@ -13,16 +14,15 @@ import os
 import sys
 import json
 import time
+import queue
 import logging
 import argparse
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Optional, Callable
 
 # 确保能找到 src 模块
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-from src.adapter.models import StandardJob
 
 # ═══════════════════════════════════════
 # 全局配置
@@ -39,90 +39,82 @@ CITIES = [
     "长沙", "天津", "重庆", "苏州", "郑州", "东莞",
 ]
 
-PAGES_PER_KEYWORD = 5          # 每个关键词每城市爬取页数
-INTER_CITY_DELAY = 10          # 切换城市等待（秒，仅串行模式生效）
-
-RAW_BASE = os.path.join("data", "raw")   # data/raw/{source}/{city}/
+RAW_BASE = os.path.join("data", "raw")     # data/raw/{source}/{city}/{keyword}.json
 MERGED_DIR = os.path.join("data", "adapted")
 
 
 # ═══════════════════════════════════════
-# 日志系统
+# 日志系统 — 文件 + 队列（供 rich 消费）
 # ═══════════════════════════════════════
 
-class TqdmLoggingHandler(logging.Handler):
-    """兼容 tqdm 进度条的日志处理器：日志输出到 tqdm.write 避免破坏进度条"""
+class LogQueueHandler(logging.Handler):
+    """将日志记录推送到线程安全队列，供主线程 rich 显示"""
 
-    def __init__(self, level=logging.NOTSET):
+    def __init__(self, log_queue: queue.Queue, level=logging.NOTSET):
         super().__init__(level)
-        # 延迟导入，避免 tqdm 成为硬依赖
-        self._tqdm_write = None
+        self.log_queue = log_queue
 
     def emit(self, record):
         try:
-            from tqdm import tqdm
             msg = self.format(record)
-            tqdm.write(msg)
-        except ImportError:
-            # 无 tqdm 时回退 stderr
-            print(self.format(record), file=sys.stderr)
+            self.log_queue.put(("log", msg))
+        except Exception:
+            self.handleError(record)
 
 
-def setup_logging(source: str, log_level: str = "INFO") -> logging.Logger:
-    """配置双通道日志：文件（完整 DEBUG）+ 控制台（INFO + tqdm 兼容）
-
-    Returns:
-        日志文件路径
-    """
+def setup_file_logger(source: str) -> logging.Logger:
+    """仅文件日志（全量 DEBUG），返回 logger 实例"""
     logger = logging.getLogger("crawler")
     logger.setLevel(logging.DEBUG)
     logger.handlers.clear()
 
-    # ── 文件日志（全量 DEBUG） ──
     log_dir = os.path.join("data", "logs")
     os.makedirs(log_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file = os.path.join(log_dir, f"crawl_{source}_{timestamp}.log")
+
     fh = logging.FileHandler(log_file, encoding="utf-8")
     fh.setLevel(logging.DEBUG)
     fh.setFormatter(logging.Formatter(
-        "%(asctime)s | %(levelname)-5s | %(threadName)-12s | %(message)s",
-        datefmt="%H:%M:%S",
+        "%(asctime)s | %(levelname)-5s | %(threadName)-10s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
     ))
     logger.addHandler(fh)
 
-    # ── 控制台日志（INFO 以上，兼容 tqdm） ──
-    ch = TqdmLoggingHandler()
-    ch.setLevel(getattr(logging, log_level.upper(), logging.INFO))
-    ch.setFormatter(logging.Formatter(
-        "%(asctime)s | %(message)s",
+    return logger
+
+
+def add_queue_handler(logger: logging.Logger, q: queue.Queue, level: str = "INFO"):
+    """给 logger 追加一个控制台队列 handler"""
+    qh = LogQueueHandler(q)
+    qh.setLevel(getattr(logging, level.upper(), logging.INFO))
+    qh.setFormatter(logging.Formatter(
+        "%(asctime)s | %(threadName)-10s | %(message)s",
         datefmt="%H:%M:%S",
     ))
-    logger.addHandler(ch)
-
-    logger.info("=" * 60)
-    logger.info(f"日志文件: {log_file}")
-    logger.info("=" * 60)
-
-    return logger, log_file
+    logger.addHandler(qh)
 
 
 # ═══════════════════════════════════════
 # 文件 IO
 # ═══════════════════════════════════════
 
-def save_keyword_result(jobs: List[dict], source: str, city: str, keyword: str):
-    """以城市/关键词为粒度保存原始数据 → data/raw/{source}/{city}/{keyword}.json"""
+def keyword_fragment_path(source: str, city: str, keyword: str) -> str:
+    """返回碎片文件路径"""
     city_dir = os.path.join(RAW_BASE, source, _safe_filename(city))
-    os.makedirs(city_dir, exist_ok=True)
-    filepath = os.path.join(city_dir, f"{_safe_filename(keyword)}.json")
+    return os.path.join(city_dir, f"{_safe_filename(keyword)}.json")
+
+
+def save_keyword_result(jobs: List[dict], source: str, city: str, keyword: str) -> str:
+    """以城市/关键词为粒度保存原始数据 → data/raw/{source}/{city}/{keyword}.json"""
+    filepath = keyword_fragment_path(source, city, keyword)
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(jobs, f, ensure_ascii=False, indent=2)
     return filepath
 
 
 def _safe_filename(s: str) -> str:
-    """将字符串转为安全的文件名"""
     unsafe = r'<>:"/\|?*'
     for c in unsafe:
         s = s.replace(c, "_")
@@ -130,7 +122,7 @@ def _safe_filename(s: str) -> str:
 
 
 def load_all_fragments(source: str) -> List[dict]:
-    """加载某个来源的所有碎片文件，返回合并后的原始数据列表"""
+    """加载某个来源的所有碎片文件"""
     source_dir = os.path.join(RAW_BASE, source)
     if not os.path.isdir(source_dir):
         return []
@@ -148,37 +140,43 @@ def load_all_fragments(source: str) -> List[dict]:
                     jobs = json.load(f)
                 if isinstance(jobs, list):
                     all_jobs.extend(jobs)
-            except Exception as e:
-                logger = logging.getLogger("crawler")
-                logger.warning(f"读取碎片文件失败 {fpath}: {e}")
+            except Exception:
+                pass
     return all_jobs
 
 
-def run_merge(source: str, logger: logging.Logger, adapter) -> Optional[str]:
+def run_merge(source: str, console, file_logger=None, adapter=None) -> Optional[str]:
     """合并某个来源所有碎片文件，去重后输出 merged JSON"""
-    logger.info(f"🔄 开始合并 {source} 碎片文件...")
+    if adapter is None:
+        adapter = _get_adapter(source)
+    if adapter is None:
+        console.print(f"[red]未知来源: {source}[/]")
+        return None
+
+    printer = console.print
+
+    printer(f"🔄 开始合并 [bold]{source}[/] 碎片文件...")
+    if file_logger:
+        file_logger.info(f"🔄 开始合并 {source} 碎片文件...")
 
     raw_jobs = load_all_fragments(source)
     if not raw_jobs:
-        logger.warning(f"⚠ 没有找到 {source} 的碎片文件，跳过合并")
+        printer(f"[yellow]⚠ 没有找到 {source} 的碎片文件，跳过合并[/]")
         return None
 
-    logger.info(f"  加载碎片: {len(raw_jobs)} 条原始数据")
+    printer(f"  加载碎片: {len(raw_jobs)} 条原始数据")
 
-    # 适配为 StandardJob
     adapted = []
     failed = 0
     for item in raw_jobs:
         try:
             adapted.append(adapter.adapt(item))
-        except Exception as e:
+        except Exception:
             failed += 1
-            logger.debug(f"  适配失败: {e}")
 
     if failed:
-        logger.info(f"  适配失败 {failed} 条（已记录到 DEBUG 日志）")
+        printer(f"  [dim]适配失败 {failed} 条[/]")
 
-    # 全局去重（基于 title + company + city + salary_raw）
     seen = set()
     unique = []
     for j in adapted:
@@ -187,18 +185,14 @@ def run_merge(source: str, logger: logging.Logger, adapter) -> Optional[str]:
             seen.add(key)
             unique.append(j)
 
-    logger.info(f"  适配成功: {len(adapted)}, 去重后: {len(unique)} 条")
+    printer(f"  适配成功: {len(adapted)}, 去重后: {len(unique)} 条")
 
-    # 输出合并文件
     os.makedirs(MERGED_DIR, exist_ok=True)
     output_path = os.path.join(MERGED_DIR, f"{source}_adapted.json")
     with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(
-            [j.to_dict() for j in unique],
-            f, ensure_ascii=False, indent=2,
-        )
+        json.dump([j.to_dict() for j in unique], f, ensure_ascii=False, indent=2)
 
-    logger.info(f"✅ 合并完成: {output_path} ({len(unique)} 条)")
+    printer(f"[green]✅ 合并完成: {output_path} ({len(unique)} 条)[/]")
     return output_path
 
 
@@ -207,50 +201,58 @@ def run_merge(source: str, logger: logging.Logger, adapter) -> Optional[str]:
 # ═══════════════════════════════════════
 
 def crawl_city(source: str, city: str, keywords: List[str],
-               pages: int, delay: float, logger: logging.Logger) -> dict:
+               pages: int, delay: float, force: bool,
+               progress_callback: Callable) -> dict:
     """单个城市所有关键词的爬取任务（跑在同一线程）
 
     Returns:
         {keyword: count} 统计字典
     """
-    logger.info(f"📍 [{source}] [{city}] 开始爬取 {len(keywords)} 个关键词")
+    from src.crawler.wuyou import WuyouCrawler
+    from src.crawler.zhipin import ZhipinCrawler
+    from src.adapter.wuyou_adapter import WuyouAdapter
+    from src.adapter.zhipin_adapter import ZhipinAdapter
+
+    log = logging.getLogger("crawler")
 
     if source == "wuyou":
-        from src.crawler.wuyou import WuyouCrawler
-        from src.adapter.wuyou_adapter import WuyouAdapter
-        crawler = WuyouCrawler(delay=delay)
+        crawler = WuyouCrawler(delay=delay, logger=log)
         adapter = WuyouAdapter()
     elif source == "zhipin":
-        from src.crawler.zhipin import ZhipinCrawler
-        from src.adapter.zhipin_adapter import ZhipinAdapter
-        crawler = ZhipinCrawler(delay=delay)
+        crawler = ZhipinCrawler(delay=delay, logger=log)
         adapter = ZhipinAdapter()
     else:
-        logger.error(f"未知来源: {source}")
         return {}
 
     stats = {}
     for keyword in keywords:
-        kw_start = time.time()
-        logger.info(f"  🔍 [{city}] 搜索 '{keyword}'...")
+        # ── 检查碎片文件是否已存在 ──
+        frag_path = keyword_fragment_path(source, city, keyword)
+        if os.path.isfile(frag_path) and not force:
+            log.info(f"⏭️ SKIP | {source}/{city}/{keyword}  → 已存在 (--force 可覆盖)")
+            progress_callback(0)
+            continue
+
+        log.info(f"🚀 START | {source}/{city}/{keyword}  → 爬取 {pages} 页")
         try:
             raw_jobs = crawler.crawl(keyword, city, max_pages=pages)
             if not raw_jobs:
-                logger.info(f"  ⏭️ [{city}] '{keyword}' 无数据")
+                log.info(f"⏹️ END  | {source}/{city}/{keyword}  → 无数据")
                 stats[keyword] = 0
+                progress_callback(0)
                 continue
 
-            # 适配
             adapted = []
             for j in raw_jobs:
                 try:
                     adapted.append(adapter.adapt(j))
-                except Exception as e:
-                    logger.debug(f"  [{city}] '{keyword}' 适配单条失败: {e}")
+                except Exception:
+                    pass
 
             if not adapted:
-                logger.info(f"  ⏭️ [{city}] '{keyword}' 适配后为空")
+                log.info(f"⏹️ END  | {source}/{city}/{keyword}  → 适配后为空")
                 stats[keyword] = 0
+                progress_callback(0)
                 continue
 
             # 关键词级去重
@@ -264,22 +266,193 @@ def crawl_city(source: str, city: str, keywords: List[str],
 
             # 写碎片文件
             dict_list = [j.to_dict() for j in unique]
-            filepath = save_keyword_result(dict_list, source, city, keyword)
-            elapsed = time.time() - kw_start
-            logger.info(f"  ✅ [{city}] '{keyword}' → {len(unique)} 条 ({elapsed:.0f}s) → {filepath}")
+            save_keyword_result(dict_list, source, city, keyword)
             stats[keyword] = len(unique)
+            log.info(f"✅ DONE | {source}/{city}/{keyword}  → {len(unique)} 条 → data/raw/{source}/{city}/{keyword}.json")
+            progress_callback(len(unique))
 
-            # 来源内部防反爬间隔
             time.sleep(delay)
 
         except Exception as e:
-            logger.error(f"  ❌ [{city}] '{keyword}' 异常: {e}", exc_info=True)
+            log.error(f"❌ FAIL | {source}/{city}/{keyword}  → {e}")
             stats[keyword] = -1
+            progress_callback(0)
             continue
 
-    total = sum(v for v in stats.values() if v > 0)
-    logger.info(f"📍 [{source}] [{city}] 完成, 总计 {total} 条")
     return stats
+
+
+# ═══════════════════════════════════════
+# Rich 实时显示
+# ═══════════════════════════════════════
+
+def run_live_display(sources: List[str], cities_to_crawl: List[str],
+                     keywords_to_crawl: List[str], args,
+                     file_logger: logging.Logger) -> None:
+    """用 rich Live 管理日志面板 + 进度条，驱动整个爬取流程"""
+    from rich.console import Console
+    from rich.live import Live
+    from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
+
+    console = Console()
+    log_queue: "queue.Queue" = queue.Queue()
+    add_queue_handler(file_logger, log_queue, args.log_level)
+
+    log_source = "+".join(sources) if args.source == "all" else args.source
+
+    # ── Rich 组件 ──
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=None),
+        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        TextColumn("({task.completed}/{task.total})"),
+        TimeElapsedColumn(),
+        console=console,
+        expand=True,
+    )
+
+    # 收集实际要爬的关键词（考虑 force）
+    all_tasks = []  # [(source, city, keyword)]
+    for source in sources:
+        actual_kw = _resolve_keywords(source, keywords_to_crawl)
+        for city in cities_to_crawl:
+            for kw in actual_kw:
+                if args.force or not os.path.isfile(keyword_fragment_path(source, city, kw)):
+                    all_tasks.append((source, city, kw))
+
+    if not all_tasks:
+        console.print("[yellow]所有碎片文件已存在，跳过爬取（使用 --force 强制重爬）[/]")
+    else:
+        task_id = progress.add_task(
+            f"[cyan]{log_source} 爬取进度",
+            total=len(all_tasks),
+        )
+
+    # 日志缓存（保留最近 50 行）
+    MAX_LOG_LINES = 50
+    log_lines: List[str] = []
+
+    def make_callback(_src, _city):
+        def cb(_count):
+            log_queue.put(("progress",))
+        return cb
+
+    with Live(
+        console=console,
+        refresh_per_second=4,
+        screen=True,
+    ) as live:
+        # 初始渲染：显示启动日志
+        log_lines.append("🟢 爬虫系统启动中...")
+        log_lines.append(f"  来源: {log_source} | 并发: {args.workers} | 页数: {args.pages}")
+        live.update(_build_layout(log_lines, progress, log_source))
+
+        if all_tasks:
+            with ThreadPoolExecutor(max_workers=args.workers,
+                                    thread_name_prefix="city") as executor:
+                source_groups = {}
+                for src, city, kw in all_tasks:
+                    source_groups.setdefault((src, city), []).append(kw)
+
+                future_map = {}
+                for (src, city), kws in source_groups.items():
+                    actual_pages, actual_delay = _resolve_source_params(src, args)
+                    future = executor.submit(
+                        crawl_city, src, city, kws,
+                        actual_pages, actual_delay, args.force,
+                        make_callback(src, city),
+                    )
+                    future_map[future] = (src, city)
+
+                done_futures = set()
+                while len(done_futures) < len(future_map):
+                    # 消费日志队列
+                    queue_drained = False
+                    while not queue_drained:
+                        try:
+                            item = log_queue.get(timeout=0.2)
+                            if item[0] == "log":
+                                log_lines.append(item[1])
+                                if len(log_lines) > MAX_LOG_LINES:
+                                    log_lines = log_lines[-MAX_LOG_LINES:]
+                            elif item[0] == "progress":
+                                progress.update(task_id, advance=1)
+                        except queue.Empty:
+                            queue_drained = True
+
+                    # 检查已完成的任务
+                    for future in list(future_map.keys()):
+                        if future not in done_futures and future.done():
+                            done_futures.add(future)
+
+                    live.update(_build_layout(log_lines, progress, log_source))
+
+                # 最后一次清空队列
+                while True:
+                    try:
+                        item = log_queue.get_nowait()
+                        if item[0] == "log":
+                            log_lines.append(item[1])
+                            if len(log_lines) > MAX_LOG_LINES:
+                                log_lines = log_lines[-MAX_LOG_LINES:]
+                        elif item[0] == "progress":
+                            progress.update(task_id, advance=1)
+                    except queue.Empty:
+                        break
+
+                live.update(_build_layout(log_lines, progress, log_source))
+
+    # ── 阶段二：合并 ──
+    if not args.no_merge and all_tasks:
+        console.print("\n[bold]阶段二：合并碎片文件[/]")
+        for source in sources:
+            run_merge(source, console, file_logger)
+
+    # 打印最后几行日志
+    console.print("\n[dim]─ 最后日志 ─[/]")
+    for line in log_lines[-5:]:
+        console.print(line)
+    console.print(f"\n[dim]完整日志流: data/logs/[/]")
+
+
+def _build_layout(log_lines, progress, title):
+    """组装 rich Layout：上方日志面板 + 下方进度条"""
+    from rich.layout import Layout
+    from rich.panel import Panel
+
+    log_text = "\n".join(log_lines[-25:]) if log_lines else "[dim]等待日志...[/]"
+    log_panel = Panel(
+        log_text,
+        title=f"[bold]{title}[/]",
+        border_style="blue",
+        height=20,
+        padding=(1, 2),
+    )
+    layout = Layout()
+    layout.split_column(
+        Layout(log_panel, name="log"),
+        Layout(progress, name="progress", size=4),
+    )
+    return layout
+
+
+# ═══════════════════════════════════════
+# 参数辅助
+# ═══════════════════════════════════════
+
+def _resolve_keywords(source, keywords_to_crawl):
+    """按来源返回实际关键词列表"""
+    if source == "zhipin":
+        return keywords_to_crawl[:5] if len(keywords_to_crawl) > 5 else keywords_to_crawl
+    return keywords_to_crawl
+
+
+def _resolve_source_params(source, args):
+    """返回 (pages, delay)"""
+    if source == "zhipin":
+        return min(args.pages, 2), max(args.delay, 8.0)
+    return args.pages, args.delay
 
 
 # ═══════════════════════════════════════
@@ -296,165 +469,58 @@ def parse_args():
             "  %(prog)s --source all                 # 爬全部来源\n"
             "  %(prog)s --source wuyou --workers 5   # 爬前程无忧，5并发\n"
             "  %(prog)s --cities 北京 上海 深圳       # 仅指定城市\n"
+            "  %(prog)s --force                      # 强制重新爬取\n"
             "  %(prog)s --merge-only                 # 仅合并已有碎片\n"
-            "  %(prog)s --no-merge                   # 只爬不合并\n"
         ),
     )
-    parser.add_argument(
-        "--source", choices=["wuyou", "zhipin", "all"], default="zhipin",
-        help="爬虫来源 (默认: zhipin, 因 wuyou 反爬严格)",
-    )
-    parser.add_argument(
-        "--workers", type=int, default=3, choices=range(1, 6),
-        help="城市级并发数 (1-5, 默认 3)",
-    )
-    parser.add_argument(
-        "--cities", nargs="*",
-        help="指定城市列表，不传则爬所有城市",
-    )
-    parser.add_argument(
-        "--keywords", nargs="*",
-        help="指定关键词列表，不传则爬所有关键词",
-    )
-    parser.add_argument(
-        "--pages", type=int, default=5,
-        help="每个关键词每城市爬取页数 (默认 5)",
-    )
-    parser.add_argument(
-        "--delay", type=float, default=5.0,
-        help="请求间隔秒数 (默认 5.0)",
-    )
-    parser.add_argument(
-        "--no-merge", action="store_true",
-        help="爬取后不合并碎片文件",
-    )
-    parser.add_argument(
-        "--merge-only", action="store_true",
-        help="仅合并已有碎片文件，不爬取",
-    )
-    parser.add_argument(
-        "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING"],
-        help="控制台日志级别 (默认 INFO)",
-    )
+    parser.add_argument("--source", choices=["wuyou", "zhipin", "all"],
+                        default="zhipin",
+                        help="爬虫来源 (默认: zhipin)")
+    parser.add_argument("--workers", type=int, default=3, choices=range(1, 6),
+                        help="城市级并发数 (1-5, 默认 3)")
+    parser.add_argument("--cities", nargs="*", help="指定城市列表")
+    parser.add_argument("--keywords", nargs="*", help="指定关键词列表")
+    parser.add_argument("--pages", type=int, default=5,
+                        help="每个关键词每城市爬取页数 (默认 5)")
+    parser.add_argument("--delay", type=float, default=5.0,
+                        help="请求间隔秒数 (默认 5.0)")
+    parser.add_argument("--force", action="store_true",
+                        help="强制重新爬取（不跳过已有碎片文件）")
+    parser.add_argument("--no-merge", action="store_true",
+                        help="爬取后不合并碎片文件")
+    parser.add_argument("--merge-only", action="store_true",
+                        help="仅合并已有碎片文件，不爬取")
+    parser.add_argument("--log-level", default="INFO",
+                        choices=["DEBUG", "INFO", "WARNING"],
+                        help="控制台日志级别 (默认 INFO)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-
-    # ── 日志 ──
     sources = ["wuyou", "zhipin"] if args.source == "all" else [args.source]
-
-    # 合并模式用第一个来源名打日志
-    log_source = "+".join(sources) if args.source == "all" else args.source
-    logger, log_file = setup_logging(log_source, args.log_level)
-
-    # ── 日志中记录启动信息 ──
-    logger.info("职镜 - 数据采集系统")
-    logger.info(f"来源: {args.source} | 并发数: {args.workers} | 页数: {args.pages} | 间隔: {args.delay}s")
-    logger.info(f"城市: {args.cities or '(全部)'} | 关键词: {args.keywords or '(全部)'}")
-
-    # ── 仅合并模式 ──
-    if args.merge_only:
-        logger.info(">>> 仅合并模式 <<<")
-        for source in sources:
-            adapter = _get_adapter(source)
-            if adapter:
-                run_merge(source, logger, adapter)
-        logger.info("合并完成")
-        return
-
-    # ── 准备城市和关键词列表 ──
     cities_to_crawl = args.cities or CITIES
     keywords_to_crawl = args.keywords or KEYWORDS
 
-    # ── 阶段一：并发爬取 ──
-    for source in sources:
-        logger.info(f"\n{'='*60}")
-        logger.info(f"阶段一: 爬取 {source}")
-        logger.info(f"{'='*60}")
+    log_source = "+".join(sources) if args.source == "all" else args.source
+    file_logger = setup_file_logger(log_source)
+    file_logger.info("职镜 - 数据采集系统")
+    file_logger.info(f"来源: {args.source} | 并发: {args.workers} | 页数: {args.pages} | 间隔: {args.delay}s")
 
-        # BOSS 限制更严，自动降低参数
-        if source == "zhipin":
-            actual_pages = min(args.pages, 2)
-            actual_delay = max(args.delay, 8.0)
-            zhipin_kw = keywords_to_crawl[:5] if len(keywords_to_crawl) > 5 else keywords_to_crawl
-            logger.info(f"BOSS直聘使用保守配置: 页数={actual_pages}, 间隔={actual_delay}s, 关键词={len(zhipin_kw)}个")
-        else:
-            actual_pages = args.pages
-            actual_delay = args.delay
-            zhipin_kw = keywords_to_crawl
-
-        actual_kw = zhipin_kw if source == "zhipin" else keywords_to_crawl
-
-        all_stats = {}
-        failed_cities = 0
-
-        with ThreadPoolExecutor(
-            max_workers=args.workers,
-            thread_name_prefix=f"city_{source}",
-        ) as executor:
-            future_map = {
-                executor.submit(
-                    crawl_city, source, city, actual_kw,
-                    actual_pages, actual_delay, logger,
-                ): city
-                for city in cities_to_crawl
-            }
-
-            # 通过 as_completed 配合 tqdm 显示进度
-            from tqdm import tqdm
-            for future in tqdm(
-                as_completed(future_map),
-                total=len(future_map),
-                desc=f"{source} 城市进度",
-                unit="城",
-                ncols=80,
-                leave=True,
-            ):
-                city = future_map[future]
-                try:
-                    stats = future.result()
-                    all_stats[city] = stats
-                    city_total = sum(v for v in stats.values() if v > 0)
-                    if city_total == 0:
-                        failed_cities += 1
-                except Exception as e:
-                    logger.error(f"❌ [{source}] [{city}] 任务异常: {e}", exc_info=True)
-                    all_stats[city] = {}
-                    failed_cities += 1
-
-        # 汇总
-        grand_total = sum(
-            v for s in all_stats.values() for v in s.values() if v > 0
-        )
-        logger.info(f"\n{'='*60}")
-        logger.info(f"爬取完成: {source}")
-        logger.info(f"  城市: {len(cities_to_crawl)}, 失败: {failed_cities}")
-        logger.info(f"  总计: {grand_total} 条")
-        logger.info(f"  碎片目录: {os.path.join(RAW_BASE, source)}")
-        logger.info(f"{'='*60}")
-
-    # ── 阶段二：合并 ──
-    if not args.no_merge:
-        logger.info(f"\n{'='*60}")
-        logger.info("阶段二: 合并碎片文件")
-        logger.info(f"{'='*60}")
-
+    # ── 仅合并模式 ──
+    if args.merge_only:
+        from rich.console import Console
+        console = Console()
         for source in sources:
-            adapter = _get_adapter(source)
-            if adapter:
-                run_merge(source, logger, adapter)
+            run_merge(source, console, file_logger)
+        console.print("[green]合并完成[/]")
+        return
 
-        logger.info("\n所有任务完成")
-    else:
-        logger.info("\n爬取完成（已跳过合并）")
-
-    logger.info(f"完整日志: {log_file}")
+    # ── 爬取 + 合并 ──
+    run_live_display(sources, cities_to_crawl, keywords_to_crawl, args, file_logger)
 
 
 def _get_adapter(source: str):
-    """延迟导入适配器"""
     if source == "wuyou":
         from src.adapter.wuyou_adapter import WuyouAdapter
         return WuyouAdapter()

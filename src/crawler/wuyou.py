@@ -10,6 +10,7 @@
 
 import time
 import json
+import logging
 from typing import List, Optional
 from urllib.parse import urlencode
 
@@ -38,8 +39,9 @@ NEXT_PAGE_SELECTORS = [
 class WuyouCrawler(BaseCrawler):
     """前程无忧爬虫"""
 
-    def __init__(self, delay: float = 5.0, max_retries: int = 3):
-        super().__init__(delay, max_retries)
+    def __init__(self, delay: float = 5.0, max_retries: int = 3,
+                 logger: logging.Logger = None):
+        super().__init__(delay, max_retries, logger)
         self.rate_limiter = RateLimiter(min_interval=delay)
 
     @staticmethod
@@ -73,7 +75,7 @@ class WuyouCrawler(BaseCrawler):
                 page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(500)
             except Exception as e:
-                print(f"  ⚠ 异常: {e}")
+                self.log(f"  ⚠ 异常: {e}", level="warning")
             browser.close()
         return captured
 
@@ -104,7 +106,7 @@ class WuyouCrawler(BaseCrawler):
                         if "json" in response.headers.get("content-type", "").lower():
                             all_jobs.extend(_parse_search_json(response.text(), "wuyou"))
                     except Exception as e:
-                        print(f"  ⚠ 解析 API 响应失败: {e}")
+                        self.log(f"  ⚠ 解析 API 响应失败: {e}", level="warning")
 
             pw_page.on("response", on_response)
 
@@ -112,19 +114,19 @@ class WuyouCrawler(BaseCrawler):
             # 第1页：URL 导航
             # ═══════════════════════
             self.rate_limiter.wait()
-            print(f"  → 第1页 导航至: {url}")
+            self.log(f"  [1/{max_pages}] 导航至: {url}")
             try:
                 pw_page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 pw_page.wait_for_timeout(800)
-                print(f"  → 第1页: 累计 {len(all_jobs)} 条")
+                self.log(f"  [1/{max_pages}] 响应 → 累计 {len(all_jobs)} 条")
             except Exception as e:
-                print(f"  ⚠ 第1页加载异常: {e}")
+                self.log(f"  [1/{max_pages}] ⚠ 加载异常: {e}", level="warning")
 
             # ═══════════════════════
             # 第2页起：点击翻页
             # ═══════════════════════
             for page_num in range(2, max_pages + 1):
-                print(f"  → 第{page_num}页 点击翻页...")
+                self.log(f"  [{page_num}/{max_pages}] 点击翻页...")
                 prev_count = len(all_jobs)
 
                 next_btn = None
@@ -138,7 +140,7 @@ class WuyouCrawler(BaseCrawler):
                         continue
 
                 if not next_btn:
-                    print(f"  → 停止：找不到可点的下一页按钮")
+                    self.log(f"  ⏹️ 停止：找不到可点的下一页按钮")
                     break
 
                 try:
@@ -147,11 +149,11 @@ class WuyouCrawler(BaseCrawler):
                     pw_page.wait_for_timeout(800)
 
                     if len(all_jobs) == prev_count:
-                        print(f"  → 第{page_num}页：无新数据，可能已到最后一页")
+                        self.log(f"  [{page_num}/{max_pages}] ⏹️ 无新数据，可能已到最后一页")
                         break
-                    print(f"  → 第{page_num}页: 新 {len(all_jobs) - prev_count} 条，累计 {len(all_jobs)} 条")
+                    self.log(f"  [{page_num}/{max_pages}] +{len(all_jobs) - prev_count} 条 → 累计 {len(all_jobs)} 条")
                 except Exception as e:
-                    print(f"  ⚠ 第{page_num}页翻页异常: {e}")
+                    self.log(f"  [{page_num}/{max_pages}] ⚠ 翻页异常: {e}", level="warning")
                     break
 
                 time.sleep(self.delay)
@@ -167,7 +169,7 @@ class WuyouCrawler(BaseCrawler):
                 seen.add(jid)
                 unique.append(j)
 
-        print(f"[前程无忧] 完成: {city} - '{keyword}'，共 {len(unique)} 条（去重后）")
+        self.log(f"  🏁 去重完成: {len(all_jobs)} → {len(unique)} 条")
         return unique
 
 

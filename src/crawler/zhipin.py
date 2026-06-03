@@ -2,6 +2,7 @@
 
 import time
 import json
+import logging
 from typing import List, Optional
 from urllib.parse import quote
 
@@ -50,8 +51,9 @@ class ZhipinCrawler(BaseCrawler):
     2. 如果 API 无响应（被屏蔽等），返回空数据（DOM 兜底未实现）
     """
 
-    def __init__(self, delay: float = 6.0, max_retries: int = 3):
-        super().__init__(delay, max_retries)
+    def __init__(self, delay: float = 6.0, max_retries: int = 3,
+                 logger: logging.Logger = None):
+        super().__init__(delay, max_retries, logger)
         self.rate_limiter = RateLimiter(min_interval=delay)
 
     def fetch_list(self, keyword: str, city: str, page: int = 1) -> List[dict]:
@@ -94,17 +96,17 @@ class ZhipinCrawler(BaseCrawler):
                         jobs = _parse_zhipin_json(text, source="zhipin")
                         captured_data.extend(jobs)
                 except Exception as e:
-                    print(f"  ⚠ 解析 BOSS API 响应失败: {e}")
+                    self.log(f"  ⚠ 解析 BOSS API 响应失败: {e}", level="warning")
 
             page.on("response", on_response)
 
             try:
-                print(f"  → 导航至: {url}")
+                self.log(f"  → 导航至 BOSS 搜索页")
                 page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                # 等待 API 响应 + 动态渲染
                 time.sleep(5)
+                self.log(f"  → 页面加载完成，累计 {len(captured_data)} 条")
             except Exception as e:
-                print(f"  ⚠ 页面加载异常: {e}")
+                self.log(f"  ⚠ 页面加载异常: {e}", level="warning")
 
             browser.close()
 
@@ -126,19 +128,18 @@ class ZhipinCrawler(BaseCrawler):
         return None
 
     def crawl(self, keyword: str, city: str, max_pages: int = 2) -> List[dict]:
-        """爬取（BOSS 限制较严，max_pages 默认 2）"""
         all_jobs = []
         for page_num in range(1, max_pages + 1):
-            print(f"[BOSS直聘] {city} - '{keyword}' 第 {page_num}/{max_pages} 页...")
+            self.log(f"  [{page_num}/{max_pages}] 开始爬取...")
             jobs = self.fetch_list(keyword, city, page_num)
             if not jobs:
-                print(f"  → 无更多数据，停止")
+                self.log(f"  [{page_num}/{max_pages}] ⏹️ 无更多数据")
                 break
             all_jobs.extend(jobs)
-            print(f"  → 获取 {len(jobs)} 条，累计 {len(all_jobs)} 条")
+            self.log(f"  [{page_num}/{max_pages}] +{len(jobs)} 条 → 累计 {len(all_jobs)} 条")
             time.sleep(self.delay)
 
-        print(f"[BOSS直聘] 完成: {city} - '{keyword}'，共 {len(all_jobs)} 条")
+        self.log(f"  🏁 爬取完成: 共 {len(all_jobs)} 条")
         return all_jobs
 
 

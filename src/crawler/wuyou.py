@@ -1,13 +1,16 @@
-"""前程无忧爬虫：基于 Playwright，监听 /api/job/search-pc API 响应获取数据"""
+"""前程无忧爬虫：基于 Playwright，监听 /api/job/search-pc API 响应获取数据
 
-import re
+翻页方式：
+- 第1页：URL 导航
+- 第2页起：点击"下一页"按钮触发 SPA 翻页
+"""
+
 import time
 import json
 from typing import List, Optional
 from urllib.parse import urlencode
 
 from playwright.sync_api import sync_playwright
-from xgboost.testing.data import joblib
 
 from .base import BaseCrawler
 from .utils import RateLimiter
@@ -34,110 +37,195 @@ CITY_CODES = {
 
 SEARCH_BASE = "https://we.51job.com/pc/search"
 
+# 翻页按钮选择器（优先精确路径，兜底简化版）
+NEXT_PAGE_SELECTORS = [
+    "#app > div > div.post.search-bg > div > div > div.search-containter > div.j_result > div > div:nth-child(2) > div > div.bottom-page > div > div > div > button.btn-next",
+    "button.btn-next",
+    "button:has-text('下一页')",
+]
+
 
 class WuyouCrawler(BaseCrawler):
-    """前程无忧爬虫（Playwright + API 监听）
-
-    核心逻辑：
-    1. 访问搜索页 URL，页面加载时自动请求 /api/job/search-pc
-    2. 通过 Playwright 的 route 或 on_response 拦截该 API 的 JSON 响应
-    3. 从 JSON 中提取完整的职位信息
-    """
+    """前程无忧爬虫（Playwright + API 监听 + 点击翻页）"""
 
     def __init__(self, delay: float = 5.0, max_retries: int = 3):
         super().__init__(delay, max_retries)
         self.rate_limiter = RateLimiter(min_interval=delay)
 
     @staticmethod
-    def _build_search_url(keyword: str, city_code: str, page: int = 1) -> str:
-        """构造搜索 URL"""
-        params = {
-            "keyword": keyword,
-            "jobArea": city_code,
-            "page": str(page),
-        }
+    def _build_search_url(keyword: str, city_code: str) -> str:
+        """构造搜索 URL（仅用于第1页，不带 page 参数）"""
+        params = {"keyword": keyword, "jobArea": city_code}
         return f"{SEARCH_BASE}?{urlencode(params)}"
 
+    def _create_context(self, p):
+        """创建浏览器上下文，统一配置"""
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/125.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1920, "height": 1080},
+        )
+        return browser, context
+
     def fetch_list(self, keyword: str, city: str, page: int = 1) -> List[dict]:
+        """单页获取（仅用于独立调用，不参与翻页流程）
+        
+        Note: crawl() 已接管翻页逻辑，此方法保留供单页测试用。
+        """
+        city_code = CITY_CODES.get(city, "")
+        if not city_code:
+            return []
+        url = self._build_search_url(keyword, city_code)
+        self.rate_limiter.wait()
+
+        with sync_playwright() as p:
+            browser, context = self._create_context(p)
+            page = context.new_page()
+            captured = []
+
+            def on_response(response):
+                if "/api/job/search-pc" in response.url and "GET" in response.request.method.upper():
+                    try:
+                        ct = response.headers.get("content-type", "")
+                        if "json" in ct.lower():
+                            jobs = _parse_search_json(response.text(), source="wuyou")
+                            captured.extend(jobs)
+                    except Exception:
+                        pass
+
+            page.on("response", on_response)
+            try:
+                with page.expect_response(
+                    lambda r: "/api/job/search-pc" in r.url and r.status == 200,
+                    timeout=20000,
+                ):
+                    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(1000)
+            except Exception as e:
+                print(f"  ⚠ 异常: {e}")
+
+            browser.close()
+        return captured
+
+    def fetch_detail(self, url: str) -> Optional[dict]:
+        return None
+
+    def crawl(self, keyword: str, city: str, max_pages: int = 10, wait_time=500) -> List[dict]:
+        """爬取指定城市/关键词的多页数据
+        
+        核心流程：
+        1. 打开 Playwright 浏览器
+        2. 第1页: URL 导航 → 拦截 API → 提取数据
+        3. 第2页起: 点击"下一页"按钮 → 拦截 API → 提取数据
+        4. 基于 jobId 去重（防止同一响应被多次拦截）
+        """
         city_code = CITY_CODES.get(city, "")
         if not city_code:
             return []
 
-        url = self._build_search_url(keyword, city_code, page)
-        self.rate_limiter.wait()
+        url = self._build_search_url(keyword, city_code)
+        all_jobs: List[dict] = []
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/125.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1920, "height": 1080},
-            )
-            page = context.new_page()
+            browser, context = self._create_context(p)
+            pw_page = context.new_page()
 
-            captured_data = []
+            # ── 全局 API 响应拦截 ──
+            captured_page_data: List[dict] = []
 
             def on_response(response):
-                resp_url = response.url
-                if "/api/job/search-pc" in resp_url and response.request.method.upper() == "GET":
+                if "/api/job/search-pc" in response.url and "GET" in response.request.method.upper():
                     try:
-                        content_type = response.headers.get("content-type", "")
-                        if "json" in content_type.lower():
-                            text = response.text()
-                            jobs = _parse_search_json(text, source="wuyou")
-                            captured_data.extend(jobs)
+                        ct = response.headers.get("content-type", "")
+                        if "json" in ct.lower():
+                            jobs = _parse_search_json(response.text(), source="wuyou")
+                            captured_page_data.extend(jobs)
                     except Exception as e:
                         print(f"  ⚠ 解析 API 响应失败: {e}")
 
-            page.on("response", on_response)
+            pw_page.on("response", on_response)
 
+            # ══════════════════════════════════
+            # 第1页：URL 导航
+            # ══════════════════════════════════
+            self.rate_limiter.wait()
+            print(f"  → 第1页 导航至: {url}")
             try:
-                print(f"  → 导航至: {url}")
-                # 使用 expect_response 精准等待目标 API，避免重复 goto
-                with page.expect_response(
-                        lambda resp: "/api/job/search-pc" in resp.url and resp.status == 200,
-                        timeout=15000
+                with pw_page.expect_response(
+                    lambda r: "/api/job/search-pc" in r.url and r.status == 200,
+                    timeout=20000,
                 ):
-                    page.goto(url, wait_until="domcontentloaded", timeout=30000)
-
-                # 让可能存在的第二个请求（预加载等）也进入回调
-                page.wait_for_timeout(1000)
+                    pw_page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                # 额外等待可能的后续请求
+                pw_page.wait_for_timeout(wait_time)
             except Exception as e:
-                print(f"  ⚠ 页面加载或等待 API 异常: {e}")
+                print(f"  ⚠ 第1页加载异常: {e}")
+
+            if captured_page_data:
+                all_jobs.extend(captured_page_data)
+                print(f"  → 第1页: {len(captured_page_data)} 条")
+            else:
+                print(f"  → 第1页: 无数据")
+
+            # ══════════════════════════════════
+            # 第2页起：点击翻页按钮
+            # ══════════════════════════════════
+            for page_num in range(2, max_pages + 1):
+                print(f"  → 第{page_num}页 点击翻页...")
+
+                # 找翻页按钮
+                next_btn = None
+                for selector in NEXT_PAGE_SELECTORS:
+                    try:
+                        btn = pw_page.wait_for_selector(selector, timeout=3000)
+                        if btn and btn.is_enabled():
+                            next_btn = btn
+                            break
+                    except Exception:
+                        continue
+
+                if not next_btn:
+                    print(f"  → 没有更多页面（找不到可点击的下一页按钮）")
+                    break
+
+                # 点击按钮并等待 API 响应
+                try:
+                    captured_page_data = []
+                    with pw_page.expect_response(
+                        lambda r: "/api/job/search-pc" in r.url and r.status == 200,
+                        timeout=20000,
+                    ):
+                        next_btn.click()
+                    pw_page.wait_for_timeout(wait_time)
+
+                    if captured_page_data:
+                        all_jobs.extend(captured_page_data)
+                        print(f"  → 第{page_num}页: {len(captured_page_data)} 条，累计 {len(all_jobs)} 条")
+                    else:
+                        print(f"  → 第{page_num}页: 无新数据（可能已到最后一页）")
+                        break
+
+                except Exception as e:
+                    print(f"  ⚠ 第{page_num}页翻页异常: {e}")
+                    break
+
+                time.sleep(self.delay)
 
             browser.close()
 
-            return captured_data
-    def fetch_detail(self, url: str) -> Optional[dict]:
-        """前程无忧的 API 响应已包含完整字段，详情页不再需要"""
-        return None
-
-    def crawl(self, keyword: str, city: str, max_pages: int = 10) -> List[dict]:
-        """爬取指定城市/关键词的多页数据"""
-        all_jobs = []
-        for page_num in range(1, max_pages + 1):
-            print(f"[前程无忧] {city} - '{keyword}' 第 {page_num}/{max_pages} 页...")
-            jobs = self.fetch_list(keyword, city, page_num)
-            if not jobs:
-                print(f"  → 无更多数据，停止")
-                break
-            all_jobs.extend(jobs)
-            print(f"  → 获取 {len(jobs)} 条，累计 {len(all_jobs)} 条")
-            time.sleep(self.delay)
-
-        # 基于 jobId 去重
-        seen = set()
+        # 最终去重（基于 jobId）
+        seen_job_ids = set()
         unique = []
         for j in all_jobs:
             jid = j.get("jobId", "")
-            if not jid:
-                print(f"jid不存在: {j}")
-            if jid not in seen:
-                seen.add(jid)
+            if jid and jid not in seen_job_ids:
+                seen_job_ids.add(jid)
                 unique.append(j)
+
         print(f"[前程无忧] 完成: {city} - '{keyword}'，共 {len(unique)} 条（去重后）")
         return unique
 
@@ -146,19 +234,14 @@ class WuyouCrawler(BaseCrawler):
 # JSON 解析工具函数
 # ═══════════════════════════════════════
 
-def _extract_url_param(url: str, key: str) -> str:
-    """从 URL 中提取查询参数"""
-    m = re.search(rf"[?&]{key}=([^&]+)", url)
-    return m.group(1) if m else ""
-
 def _parse_search_json(text: str, source: str = "wuyou") -> List[dict]:
-    """解析 /api/job/search-pc 返回的 JSON，提取职位信息，并附加请求级 requestId"""
+    """解析 /api/job/search-pc 返回的 JSON"""
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
         return []
 
-    # 提取请求级 requestId（来自顶层 resultbody.requestId）
+    # 提取请求级 requestId
     request_id = ""
     resultbody = data.get("resultbody", {})
     if isinstance(resultbody, dict):
@@ -186,46 +269,39 @@ def _parse_search_json(text: str, source: str = "wuyou") -> List[dict]:
     if not items:
         return []
 
-    # 字段别名表（针对前程无忧实际返回的字段）
-    FIELD_ALIAS = {
-        "jobName": ["jobName", "job_name", "title"],
-        "companyName": ["companyName", "fullCompanyName", "company_name"],
-        "salary": ["provideSalaryString", "salary", "salaryDesc"],
-        "cityName": ["jobAreaString", "cityName", "city", "workCity"],
-        "area": ["workAreaCode", "area", "district"],
-        "degree": ["degreeString", "degree", "eduLevel"],
-        "experience": ["workYearString", "experience", "workYear"],
-        "companyType": ["companyTypeString", "companyType", "industry"],
-        "companySize": ["companySizeString", "companySize", "scale"],
-        "jobId": ["jobId", "job_id", "id"],
-        "updatedDate": ["updateDateTime", "updatedDate", "publishDate"],
-        "jobDetailUrl": ["jobHref", "jobDetailUrl", "source_url"],
-        "tags": ["jobTags", "tags", "skillLabel"],
-        "jobDesc": ["jobDescribe", "jobDesc", "description"],
-        # 额外保留原始字段（方便后续扩展）
-        "fullCompanyName": ["fullCompanyName"],
-        "hrName": ["hrName"],
-        "hrPosition": ["hrPosition"],
-    }
-
     results = []
     for item in items:
         if not isinstance(item, dict):
             continue
 
-        job = {
-            "source": source,
-            "_request_id": request_id,  # 注入请求级 ID，供后续去重
+        job = {"source": source, "_request_id": request_id}
+
+        # 字段提取（优先实际返回的字段名）
+        FIELD_MAP = {
+            "jobName": ["jobName", "job_name", "title"],
+            "companyName": ["companyName", "fullCompanyName", "company_name"],
+            "salary": ["provideSalaryString", "salary", "salaryDesc"],
+            "cityName": ["jobAreaString", "cityName", "workCity"],
+            "area": ["workAreaCode", "area", "district"],
+            "degree": ["degreeString", "degree", "eduLevel"],
+            "experience": ["workYearString", "experience", "workYear"],
+            "companyType": ["companyTypeString", "companyType", "industry"],
+            "companySize": ["companySizeString", "companySize", "scale"],
+            "jobId": ["jobId", "job_id", "id"],
+            "updatedDate": ["updateDateTime", "updatedDate", "publishDate"],
+            "jobDetailUrl": ["jobHref", "jobDetailUrl"],
+            "tags": ["jobTags", "tags", "skillLabel"],
+            "jobDesc": ["jobDescribe", "jobDesc", "description"],
         }
 
-        for standard_key, aliases in FIELD_ALIAS.items():
+        for std_key, aliases in FIELD_MAP.items():
             for alias in aliases:
                 val = item.get(alias)
                 if val is not None and val != "":
-                    job[standard_key] = val
+                    job[std_key] = val
                     break
 
-        # 构造 URL 兜底
+        # URL 兜底
         if not job.get("jobDetailUrl"):
             jid = job.get("jobId", "")
             if jid:
@@ -237,16 +313,7 @@ def _parse_search_json(text: str, source: str = "wuyou") -> List[dict]:
             job["tags"] = [t.strip() for t in tags.split(",") if t.strip()]
         elif not isinstance(tags, list):
             job["tags"] = []
-        else:
-            job["tags"] = tags
 
         results.append(job)
 
     return results
-
-if __name__ == "__main__":
-    crawler = WuyouCrawler(delay=5)
-    data = crawler.crawl("Python", "北京", max_pages=1)
-    print(f"获取 {len(data)} 条")
-    if data:
-        print(json.dumps(data[0], ensure_ascii=False, indent=2))

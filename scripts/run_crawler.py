@@ -5,10 +5,15 @@
   python scripts/run_crawler.py --source all             # 爬全部来源
   python scripts/run_crawler.py --workers 5              # 5 个城市并发
   python scripts/run_crawler.py --cities 北京 上海 深圳   # 仅指定城市
-  python scripts/run_crawler.py --force                  # 强制重新爬取（跳过自愈检查）
-  python scripts/run_crawler.py --threshold 0.5          # 降低自愈阈值（默认 0.75）
+  python scripts/run_crawler.py --proxy http://127.0.0.1:1080   # 使用代理
+  python scripts/run_crawler.py --force                  # 强制重新爬取
+  python scripts/run_crawler.py --no-randomize           # 关闭指纹随机化
+  python scripts/run_crawler.py --threshold 0.5          # 降低自愈阈值
   python scripts/run_crawler.py --merge-only             # 仅合并已有碎片文件
   python scripts/run_crawler.py --no-merge               # 只爬不合并
+  
+示例：
+  python run_crawler.py --source wuyou --delay 1 --workers 3
 """
 
 import os
@@ -248,6 +253,7 @@ def run_merge(source: str, console, file_logger=None, adapter=None) -> Optional[
 
 def crawl_city(source: str, city: str, keywords: List[str],
                pages: int, delay: float, threshold: float,
+               proxy: Optional[str], randomize: bool,
                progress_callback: Callable) -> dict:
     """单个城市所有关键词的爬取任务（跑在同一线程）
 
@@ -262,10 +268,12 @@ def crawl_city(source: str, city: str, keywords: List[str],
     log = logging.getLogger("crawler")
 
     if source == "wuyou":
-        crawler = WuyouCrawler(delay=delay, logger=log)
+        crawler = WuyouCrawler(delay=delay, logger=log,
+                               proxy=proxy, randomize=randomize)
         adapter = WuyouAdapter()
     elif source == "zhipin":
-        crawler = ZhipinCrawler(delay=delay, logger=log)
+        crawler = ZhipinCrawler(delay=delay, logger=log,
+                                proxy=proxy, randomize=randomize)
         adapter = ZhipinAdapter()
     else:
         return {}
@@ -406,6 +414,7 @@ def run_live_display(sources: List[str], cities_to_crawl: List[str],
                     future = executor.submit(
                         crawl_city, src, city, kws,
                         actual_pages, actual_delay, args.threshold,
+                        args.proxy, not args.no_randomize,
                         make_callback(src, city),
                     )
                     future_map[future] = (src, city)
@@ -514,6 +523,8 @@ def parse_args():
             "  %(prog)s --source all                 # 爬全部来源\n"
             "  %(prog)s --source wuyou --workers 5   # 爬前程无忧，5并发\n"
             "  %(prog)s --cities 北京 上海 深圳       # 仅指定城市\n"
+            "  %(prog)s --proxy http://127.0.0.1:1080  # 使用代理\n"
+            "  %(prog)s --no-randomize               # 关闭指纹随机化（更低调）\n"
             "  %(prog)s --force                      # 强制重新爬取\n"
             "  %(prog)s --threshold 0.5              # 降低自愈阈值\n"
             "  %(prog)s --merge-only                 # 仅合并已有碎片\n"
@@ -530,6 +541,11 @@ def parse_args():
                         help="每个关键词每城市爬取页数 (默认 5)")
     parser.add_argument("--delay", type=float, default=5.0,
                         help="请求间隔秒数 (默认 5.0)")
+    parser.add_argument("--proxy", type=str, default=None,
+                        help="代理 URL（如 http://user:pass@host:port），"
+                             "不传则自动从代理池(data/proxies.json) 选取")
+    parser.add_argument("--no-randomize", action="store_true",
+                        help="关闭 UA/Viewport/Locale 等指纹随机化")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
                         help=f"自愈阈值 0~1.0 (默认 {DEFAULT_THRESHOLD})，"
                              f"实际数据量 / (页数×{EXPECTED_PER_PAGE}) 低于此值则自动重爬")
@@ -555,7 +571,9 @@ def main():
     file_logger = setup_file_logger(log_source)
     file_logger.info("职镜 - 数据采集系统")
     file_logger.info(f"来源: {args.source} | 并发: {args.workers} | 页数: {args.pages} | "
-                     f"间隔: {args.delay}s | 阈值: {args.threshold}")
+                     f"间隔: {args.delay}s | 阈值: {args.threshold} | "
+                     f"随机化: {'开' if not args.no_randomize else '关'} | "
+                     f"代理: {args.proxy or '池选'}")
     if args.force:
         file_logger.info("🔧 强制模式已启用，跳过自愈检查")
 

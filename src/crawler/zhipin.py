@@ -52,8 +52,10 @@ class ZhipinCrawler(BaseCrawler):
     """
 
     def __init__(self, delay: float = 6.0, max_retries: int = 3,
-                 logger: logging.Logger = None):
-        super().__init__(delay, max_retries, logger)
+                 logger: logging.Logger = None,
+                 proxy: Optional[str] = None,
+                 randomize: bool = True):
+        super().__init__(delay, max_retries, logger, proxy, randomize)
         self.rate_limiter = RateLimiter(min_interval=delay)
 
     def fetch_list(self, keyword: str, city: str, page: int = 1) -> List[dict]:
@@ -68,16 +70,8 @@ class ZhipinCrawler(BaseCrawler):
         self.rate_limiter.wait()
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/125.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1920, "height": 1080},
-            )
-            page = context.new_page()
+            browser, ctx = self.new_browser_context(p)
+            page_ctx = ctx.new_page()
 
             captured_data = []
 
@@ -94,19 +88,26 @@ class ZhipinCrawler(BaseCrawler):
                     if "json" in content_type.lower():
                         text = response.text()
                         jobs = _parse_zhipin_json(text, source="zhipin")
+                        if not jobs:
+                            self.log(f"  ⚠ BOSS API 返回空数据（可能被反爬拦截或搜索结果为空）")
                         captured_data.extend(jobs)
                 except Exception as e:
                     self.log(f"  ⚠ 解析 BOSS API 响应失败: {e}", level="warning")
 
-            page.on("response", on_response)
+            page_ctx.on("response", on_response)
 
             try:
                 self.log(f"  → 导航至 BOSS 搜索页")
-                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                page_ctx.goto(url, wait_until="domcontentloaded", timeout=30000)
                 time.sleep(5)
                 self.log(f"  → 页面加载完成，累计 {len(captured_data)} 条")
+
+                # 页面加载成功但无数据 → 截图
+                if len(captured_data) == 0:
+                    self.save_screenshot(page_ctx, "zero_records", keyword, city, page)
             except Exception as e:
                 self.log(f"  ⚠ 页面加载异常: {e}", level="warning")
+                self.save_screenshot(page_ctx, "page_load_error", keyword, city, page)
 
             browser.close()
 

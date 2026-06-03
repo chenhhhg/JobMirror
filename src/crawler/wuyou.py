@@ -42,8 +42,10 @@ class WuyouCrawler(BaseCrawler):
     """前程无忧爬虫"""
 
     def __init__(self, delay: float = 5.0, max_retries: int = 3,
-                 logger: logging.Logger = None):
-        super().__init__(delay, max_retries, logger)
+                 logger: logging.Logger = None,
+                 proxy: Optional[str] = None,
+                 randomize: bool = True):
+        super().__init__(delay, max_retries, logger, proxy, randomize)
         self.rate_limiter = RateLimiter(min_interval=delay)
 
     @staticmethod
@@ -59,11 +61,7 @@ class WuyouCrawler(BaseCrawler):
         url = self._build_search_url(keyword, city_code)
         self.rate_limiter.wait()
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            ctx = browser.new_context(
-                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                viewport={"width": 1920, "height": 1080},
-            )
+            browser, ctx = self.new_browser_context(p)
             page = ctx.new_page()
             captured = []
             page.on("response", lambda resp: (
@@ -94,11 +92,7 @@ class WuyouCrawler(BaseCrawler):
         all_jobs: List[dict] = []
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            ctx = browser.new_context(
-                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                viewport={"width": 1920, "height": 1080},
-            )
+            browser, ctx = self.new_browser_context(p)
             pw_page = ctx.new_page()
 
             # 全局监听：所有页面的 API 响应都走同一个回调
@@ -123,6 +117,7 @@ class WuyouCrawler(BaseCrawler):
                 self.log(f"  [1/{max_pages}] 响应 → 累计 {len(all_jobs)} 条")
             except Exception as e:
                 self.log(f"  [1/{max_pages}] ⚠ 加载异常: {e}", level="warning")
+                self.save_screenshot(pw_page, "page1_load_error", keyword, city, 1)
 
             # ═══════════════════════
             # 第2页起：点击翻页
@@ -143,6 +138,7 @@ class WuyouCrawler(BaseCrawler):
 
                 if not next_btn:
                     self.log(f"  ⏹️ 停止：找不到可点的下一页按钮")
+                    self.save_screenshot(pw_page, "no_next_btn", keyword, city, page_num)
                     break
 
                 try:
@@ -152,10 +148,12 @@ class WuyouCrawler(BaseCrawler):
 
                     if len(all_jobs) == prev_count:
                         self.log(f"  [{page_num}/{max_pages}] ⏹️ 无新数据，可能已到最后一页")
+                        self.save_screenshot(pw_page, "zero_records", keyword, city, page_num)
                         break
                     self.log(f"  [{page_num}/{max_pages}] +{len(all_jobs) - prev_count} 条 → 累计 {len(all_jobs)} 条")
                 except Exception as e:
                     self.log(f"  [{page_num}/{max_pages}] ⚠ 翻页异常: {e}", level="warning")
+                    self.save_screenshot(pw_page, "click_error", keyword, city, page_num)
                     break
 
                 time.sleep(self.delay)
@@ -172,6 +170,8 @@ class WuyouCrawler(BaseCrawler):
                 unique.append(j)
 
         self.log(f"  🏁 去重完成: {len(all_jobs)} → {len(unique)} 条")
+        if len(unique) == 0:
+            self.log(f"  ⚠ 注意：最终有效数据为 0，可能爬取被反爬机制拦截")
         return unique
 
 

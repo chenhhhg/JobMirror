@@ -5,7 +5,8 @@
   python scripts/run_crawler.py --source all             # 爬全部来源
   python scripts/run_crawler.py --workers 5              # 5 个城市并发
   python scripts/run_crawler.py --cities 北京 上海 深圳   # 仅指定城市
-  python scripts/run_crawler.py --force                  # 强制重新爬取（不跳过已有文件）
+  python scripts/run_crawler.py --force                  # 强制重新爬取（跳过自愈检查）
+  python scripts/run_crawler.py --threshold 0.5          # 降低自愈阈值（默认 0.75）
   python scripts/run_crawler.py --merge-only             # 仅合并已有碎片文件
   python scripts/run_crawler.py --no-merge               # 只爬不合并
 """
@@ -41,6 +42,14 @@ CITIES = [
 
 RAW_BASE = os.path.join("data", "raw")     # data/raw/{source}/{city}/{keyword}.json
 MERGED_DIR = os.path.join("data", "adapted")
+
+# 自愈基线：每个关键词每页预期数据条数
+# wuyou ≈ 25 条/页，zhipin ≈ 15 条/页，取保守值
+EXPECTED_PER_PAGE = 20
+
+# 自愈检查默认阈值：实际数据 / (pages × EXPECTED_PER_PAGE) < 此值则重爬
+# 默认 0.75：需要至少 75% 的预期数据
+DEFAULT_THRESHOLD = 0.75
 
 
 # ═══════════════════════════════════════
@@ -145,6 +154,43 @@ def load_all_fragments(source: str) -> List[dict]:
     return all_jobs
 
 
+def should_re_crawl(frag_path: str, pages: int, threshold: float,
+                    source: str, log) -> bool:
+    """自愈检查：碎片文件数据量是否低于阈值
+
+    实际记录数 / (pages × EXPECTED_PER_PAGE) < threshold 则需重爬
+
+    Returns:
+        True → 需要重爬，False → 跳过（数据充足）
+    """
+    if not os.path.isfile(frag_path):
+        return True  # 不存在，需要爬
+
+    try:
+        with open(frag_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        log.info(f"🔧 HEAL | {source}/{os.path.basename(os.path.dirname(frag_path))}/"
+                 f"{os.path.basename(frag_path).replace('.json', '')}  "
+                 f"→ 文件损坏，重爬")
+        return True
+
+    if not isinstance(data, list):
+        return True
+
+    actual = len(data)
+    expected = pages * EXPECTED_PER_PAGE
+    ratio = actual / expected if expected > 0 else 0
+
+    if ratio < threshold:
+        log.info(f"🔧 HEAL | {source}/{os.path.basename(os.path.dirname(frag_path))}/"
+                 f"{os.path.basename(frag_path).replace('.json', '')}  "
+                 f"→ 数据不足 {actual}/{expected} ({ratio:.0%} < {threshold:.0%})，重爬")
+        return True
+
+    return False
+
+
 def run_merge(source: str, console, file_logger=None, adapter=None) -> Optional[str]:
     """合并某个来源所有碎片文件，去重后输出 merged JSON"""
     if adapter is None:
@@ -201,7 +247,7 @@ def run_merge(source: str, console, file_logger=None, adapter=None) -> Optional[
 # ═══════════════════════════════════════
 
 def crawl_city(source: str, city: str, keywords: List[str],
-               pages: int, delay: float, force: bool,
+               pages: int, delay: float, threshold: float,
                progress_callback: Callable) -> dict:
     """单个城市所有关键词的爬取任务（跑在同一线程）
 
@@ -226,10 +272,8 @@ def crawl_city(source: str, city: str, keywords: List[str],
 
     stats = {}
     for keyword in keywords:
-        # ── 检查碎片文件是否已存在 ──
         frag_path = keyword_fragment_path(source, city, keyword)
-        if os.path.isfile(frag_path) and not force:
-            log.info(f"⏭️ SKIP | {source}/{city}/{keyword}  → 已存在 (--force 可覆盖)")
+        if not should_re_crawl(frag_path, pages, threshold, source, log):
             progress_callback(0)
             continue
 
@@ -312,17 +356,18 @@ def run_live_display(sources: List[str], cities_to_crawl: List[str],
         expand=True,
     )
 
-    # 收集实际要爬的关键词（考虑 force）
+    # 收集实际要爬的关键词（考虑 force + 自愈阈值）
     all_tasks = []  # [(source, city, keyword)]
     for source in sources:
         actual_kw = _resolve_keywords(source, keywords_to_crawl)
         for city in cities_to_crawl:
             for kw in actual_kw:
-                if args.force or not os.path.isfile(keyword_fragment_path(source, city, kw)):
+                frag_path = keyword_fragment_path(source, city, kw)
+                if args.force or should_re_crawl(frag_path, args.pages, args.threshold, source, file_logger):
                     all_tasks.append((source, city, kw))
 
     if not all_tasks:
-        console.print("[yellow]所有碎片文件已存在，跳过爬取（使用 --force 强制重爬）[/]")
+        console.print("[green]✅ 所有碎片文件数据量充足，跳过爬取[/]")
     else:
         task_id = progress.add_task(
             f"[cyan]{log_source} 爬取进度",
@@ -360,7 +405,7 @@ def run_live_display(sources: List[str], cities_to_crawl: List[str],
                     actual_pages, actual_delay = _resolve_source_params(src, args)
                     future = executor.submit(
                         crawl_city, src, city, kws,
-                        actual_pages, actual_delay, args.force,
+                        actual_pages, actual_delay, args.threshold,
                         make_callback(src, city),
                     )
                     future_map[future] = (src, city)
@@ -470,6 +515,7 @@ def parse_args():
             "  %(prog)s --source wuyou --workers 5   # 爬前程无忧，5并发\n"
             "  %(prog)s --cities 北京 上海 深圳       # 仅指定城市\n"
             "  %(prog)s --force                      # 强制重新爬取\n"
+            "  %(prog)s --threshold 0.5              # 降低自愈阈值\n"
             "  %(prog)s --merge-only                 # 仅合并已有碎片\n"
         ),
     )
@@ -484,8 +530,11 @@ def parse_args():
                         help="每个关键词每城市爬取页数 (默认 5)")
     parser.add_argument("--delay", type=float, default=5.0,
                         help="请求间隔秒数 (默认 5.0)")
+    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
+                        help=f"自愈阈值 0~1.0 (默认 {DEFAULT_THRESHOLD})，"
+                             f"实际数据量 / (页数×{EXPECTED_PER_PAGE}) 低于此值则自动重爬")
     parser.add_argument("--force", action="store_true",
-                        help="强制重新爬取（不跳过已有碎片文件）")
+                        help="强制重新爬取（跳过所有检查，覆盖已有碎片）")
     parser.add_argument("--no-merge", action="store_true",
                         help="爬取后不合并碎片文件")
     parser.add_argument("--merge-only", action="store_true",
@@ -505,7 +554,10 @@ def main():
     log_source = "+".join(sources) if args.source == "all" else args.source
     file_logger = setup_file_logger(log_source)
     file_logger.info("职镜 - 数据采集系统")
-    file_logger.info(f"来源: {args.source} | 并发: {args.workers} | 页数: {args.pages} | 间隔: {args.delay}s")
+    file_logger.info(f"来源: {args.source} | 并发: {args.workers} | 页数: {args.pages} | "
+                     f"间隔: {args.delay}s | 阈值: {args.threshold}")
+    if args.force:
+        file_logger.info("🔧 强制模式已启用，跳过自愈检查")
 
     # ── 仅合并模式 ──
     if args.merge_only:

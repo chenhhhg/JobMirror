@@ -1,17 +1,22 @@
 """薪资评估器路由"""
 
-import pickle
-import os
 import pandas as pd
-from typing import List, Optional
+import numpy as np
+from typing import List
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from src.storage.engine import QueryEngine
-from src.analytics.registry import AnalyzerRegistry
+from src.model.loader import get_model_loader
+from src.model.predictor import predict_salary
+from src.model.explainer import explain_prediction
 
 router = APIRouter()
 engine = QueryEngine()
+
+# 启动时尝试加载模型
+_model_loader = get_model_loader()
+_model_loader.load()
 
 
 class EvaluateRequest(BaseModel):
@@ -25,75 +30,69 @@ class EvaluateRequest(BaseModel):
 
 @router.post("")
 def evaluate(req: EvaluateRequest):
-    """薪资评估：预测区间 + 市场定位 + 竞争力 + 相似职位
-
-    注：完整版需要加载 XGBoost 模型（阶段六完成后）。
-    当前使用基于模拟数据的统计近似。
-    """
+    """薪资评估：预测区间 + 市场定位 + 竞争力 + SHAP + 相似职位"""
     df = pd.read_parquet(engine.parquet_path)
 
-    # 1. 相似职位筛选
-    similar = df[
-        (df["city"] == req.city) &
-        (df["education_level"] == req.education_level)
-    ].copy()
-
-    if similar.empty:
-        # 兜底：只用城市
-        similar = df[df["city"] == req.city].copy()
-
+    # 相似职位
+    similar = df[df["city"] == req.city].copy()
     if similar.empty:
         raise HTTPException(status_code=404, detail=f"城市 '{req.city}' 暂无数据")
 
-    # 2. 基于经验年数估算薪资
-    exp_group = similar[
-        (similar["experience_years"] >= req.experience_years - 1) &
-        (similar["experience_years"] <= req.experience_years + 1)
-    ]
+    if _model_loader.is_loaded:
+        result = _evaluate_with_model(req, similar)
+    else:
+        result = _evaluate_statistical(req, similar)
 
-    if exp_group.empty:
-        exp_group = similar
-
-    # 3. 预测区间
-    salaries = exp_group["salary_min_k"].dropna()
-    if salaries.empty:
-        raise HTTPException(status_code=404, detail="无匹配的薪资数据")
-
-    predicted_median = round(salaries.median(), 1)
-    p20 = round(salaries.quantile(0.2), 1)
-    p80 = round(salaries.quantile(0.8), 1)
-
-    # 4. 市场百分位
-    all_salaries = similar["salary_min_k"].dropna().sort_values()
-    percentile = round((all_salaries <= predicted_median).mean() * 100, 1)
-
-    # 5. 竞争力指数（基于学历+经验匹配度）
-    city_avg = similar["salary_min_k"].mean()
-    competitiveness = round(predicted_median / city_avg * 100, 1) if city_avg else 0
-
-    # 6. 相似职位列表
-    similar_jobs = similar.head(10)[
+    # 相似职位列表（两个分支共用）
+    result["similar_jobs"] = similar.head(10)[
         ["title", "company", "salary_min_k", "salary_max_k", "experience_years", "education"]
     ].to_dict("records")
 
-    # 7. SHAP 数据（占位，模型训练后替换）
-    shap_data = {
-        "base_value": round(salaries.mean(), 1),
-        "features": [
-            {"name": "经验年数", "value": req.experience_years, "contribution": round(predicted_median * 0.3, 1)},
-            {"name": "学历等级", "value": req.education_level, "contribution": round(predicted_median * 0.15, 1)},
-            {"name": "城市", "value": req.city, "contribution": round(predicted_median * 0.2, 1)},
-            {"name": "技能", "value": ", ".join(req.skills[:3]), "contribution": round(predicted_median * 0.1, 1)},
-        ],
-        "predicted": predicted_median,
-    }
+    return result
+
+
+def _evaluate_with_model(req: EvaluateRequest, similar: pd.DataFrame) -> dict:
+    """使用 XGBoost 模型评估"""
+    preprocessor = _model_loader.preprocessor
+    feature_names = preprocessor.get("feature_names_", []) if isinstance(preprocessor, dict) else []
+
+    # 构建特征向量
+    from src.cleaning.skill_extractor import SkillExtractor
+    skill_ext = SkillExtractor("data/skill_vocab.json")
+
+    # 构建 full feature vector（全 0，按 feature_names 顺序填充）
+    features = np.zeros(len(feature_names))
+    for i, name in enumerate(feature_names):
+        if name == "experience_years":
+            features[i] = req.experience_years
+        elif name == "education_level":
+            features[i] = req.education_level
+        elif name.startswith("city_"):
+            city_name = name.replace("city_", "")
+            if city_name == req.city:
+                features[i] = 1.0
+        elif name.startswith("ind_"):
+            # 默认行业为 0（所有行业 one-hot 均 0）
+            pass
+        elif name in skill_ext.name_to_standard:
+            # 技能 one-hot
+            if name in req.skills or name.lower() in [s.lower() for s in req.skills]:
+                features[i] = 1.0
+
+    # 预测
+    prediction = predict_salary(features.reshape(1, -1))
+    shap_data = explain_prediction(features.reshape(1, -1))
+
+    # 市场百分位
+    all_salaries = similar["salary_min_k"].dropna().sort_values()
+    percentile = round((all_salaries <= prediction["median"]).mean() * 100, 1)
+
+    # 竞争力
+    city_avg = similar["salary_min_k"].mean()
+    competitiveness = round(prediction["median"] / city_avg * 100, 1) if city_avg else 0
 
     return {
-        "prediction": {
-            "median": predicted_median,
-            "p20": p20,
-            "p80": p80,
-        },
+        "prediction": prediction,
         "market_position": {
             "percentile": percentile,
             "city_avg_salary": round(city_avg, 1),
@@ -101,7 +100,51 @@ def evaluate(req: EvaluateRequest):
             "level": _competitiveness_level(competitiveness),
         },
         "shap_data": shap_data,
-        "similar_jobs": similar_jobs,
+        "model": "xgboost",
+    }
+
+
+def _evaluate_statistical(req: EvaluateRequest, similar: pd.DataFrame) -> dict:
+    """无模型时的统计降级方案"""
+    # 相近经验
+    exp_group = similar[
+        (similar["experience_years"] >= req.experience_years - 1) &
+        (similar["experience_years"] <= req.experience_years + 1)
+    ]
+    if exp_group.empty:
+        exp_group = similar
+
+    salaries = exp_group["salary_min_k"].dropna()
+    predicted_median = round(salaries.median(), 1)
+    p20 = round(salaries.quantile(0.2), 1)
+    p80 = round(salaries.quantile(0.8), 1)
+
+    all_salaries = similar["salary_min_k"].dropna().sort_values()
+    percentile = round((all_salaries <= predicted_median).mean() * 100, 1)
+    city_avg = similar["salary_min_k"].mean()
+    competitiveness = round(predicted_median / city_avg * 100, 1) if city_avg else 0
+
+    base = round(salaries.mean(), 1)
+    shap_data = {
+        "base_value": base,
+        "predicted": predicted_median,
+        "features": [
+            {"name": "经验年数", "value": req.experience_years, "contribution": round(predicted_median * 0.3, 1)},
+            {"name": "学历等级", "value": req.education_level, "contribution": round(predicted_median * 0.15, 1)},
+            {"name": "城市", "value": req.city, "contribution": round(predicted_median * 0.2, 1)},
+        ],
+    }
+
+    return {
+        "prediction": {"median": predicted_median, "p20": p20, "p80": p80},
+        "market_position": {
+            "percentile": percentile,
+            "city_avg_salary": round(city_avg, 1),
+            "competitiveness_index": competitiveness,
+            "level": _competitiveness_level(competitiveness),
+        },
+        "shap_data": shap_data,
+        "model": "statistical",
     }
 
 

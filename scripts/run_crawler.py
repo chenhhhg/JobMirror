@@ -21,7 +21,9 @@
 import os
 import sys
 import json
+import time
 import queue
+import random
 import logging
 import argparse
 from datetime import datetime
@@ -56,6 +58,13 @@ EXPECTED_PER_PAGE = 20
 # 自愈检查默认阈值：实际数据 / (pages × EXPECTED_PER_PAGE) < 此值则重爬
 # 默认 0.75：需要至少 75% 的预期数据
 DEFAULT_THRESHOLD = 0.75
+
+# ── 反爬降速默认值（均可通过 CLI 覆盖）──
+DEFAULT_RATE = 0.3          # 全局令牌桶速率（请求/秒），越小越慢
+DEFAULT_BURST = 1           # 令牌桶突发容量
+DEFAULT_KW_COOLDOWN = 12.0  # 关键词之间的基础冷却秒数（含随机抖动）
+DEFAULT_REST_EVERY = 8      # 每爬 N 个关键词长休息一次（0=关闭）
+DEFAULT_REST_SECS = 90.0    # 长休息秒数（含随机抖动）
 
 
 # ═══════════════════════════════════════
@@ -252,13 +261,29 @@ def run_merge(source: str, console, file_logger=None, adapter=None) -> Optional[
 _global_limiter = None
 
 
-def get_limiter(rate_per_sec: float = 0.5, burst: int = 1):
-    """获取全局令牌桶单例"""
+def get_limiter(rate_per_sec: float = DEFAULT_RATE, burst: int = DEFAULT_BURST):
+    """获取全局令牌桶单例（首次调用时按传入参数初始化）"""
     global _global_limiter
     if _global_limiter is None:
         from src.crawler.utils import TokenBucket
         _global_limiter = TokenBucket(rate_per_sec=rate_per_sec, burst=burst)
     return _global_limiter
+
+
+def _cooldown(log, crawled_count: int, kw_cooldown: float,
+              rest_every: int, rest_secs: float) -> None:
+    """关键词之间的降速停顿（含每 N 个关键词一次的长休息）
+
+    在每个（非首个）关键词开爬前调用。crawled_count 为此前已爬关键词数。
+    """
+    if rest_every and rest_every > 0 and crawled_count % rest_every == 0:
+        secs = rest_secs * random.uniform(0.9, 1.2)
+        log.info(f"😴 REST | 已爬 {crawled_count} 个关键词 → 长休息 {secs:.0f}s")
+        time.sleep(secs)
+    elif kw_cooldown and kw_cooldown > 0:
+        secs = kw_cooldown * random.uniform(0.8, 1.3)
+        log.info(f"⏸️ COOL | 关键词间冷却 {secs:.0f}s")
+        time.sleep(secs)
 
 
 # ═══════════════════════════════════════
@@ -268,7 +293,10 @@ def get_limiter(rate_per_sec: float = 0.5, burst: int = 1):
 def crawl_city(source: str, city: str, keywords: List[str],
                pages: int, threshold: float,
                randomize: bool,
-               progress_callback: Callable) -> dict:
+               progress_callback: Callable,
+               kw_cooldown: float = DEFAULT_KW_COOLDOWN,
+               rest_every: int = DEFAULT_REST_EVERY,
+               rest_secs: float = DEFAULT_REST_SECS) -> dict:
     """单个城市所有关键词的爬取任务（跑在同一线程）
 
     每个 worker 线程内独立：
@@ -315,12 +343,18 @@ def crawl_city(source: str, city: str, keywords: List[str],
         return {}
 
     stats = {}
+    crawled_count = 0  # 实际发起爬取的关键词数（用于降速节奏控制）
     try:
         for keyword in keywords:
             frag_path = keyword_fragment_path(source, city, keyword)
             if not should_re_crawl(frag_path, pages, threshold, source, log):
                 progress_callback(0)
                 continue
+
+            # 降速：每个（非首个）关键词开爬前冷却 / 长休息
+            if crawled_count > 0:
+                _cooldown(log, crawled_count, kw_cooldown, rest_every, rest_secs)
+            crawled_count += 1
 
             log.info(f"🚀 START | {source}/{city}/{keyword}  → 爬取 {pages} 页")
             try:
@@ -388,6 +422,9 @@ def run_live_display(sources: List[str], cities_to_crawl: List[str],
     log_queue: "queue.Queue" = queue.Queue()
     add_queue_handler(file_logger, log_queue, args.log_level)
 
+    # 按 CLI 参数初始化全局令牌桶（必须在提交线程前完成）
+    get_limiter(rate_per_sec=args.rate, burst=args.burst)
+
     log_source = "+".join(sources) if args.source == "all" else args.source
 
     # ── Rich 组件 ──
@@ -454,6 +491,7 @@ def run_live_display(sources: List[str], cities_to_crawl: List[str],
                         actual_pages, args.threshold,
                         not args.no_randomize,
                         make_callback(src, city),
+                        args.kw_cooldown, args.rest_every, args.rest_secs,
                     )
                     future_map[future] = (src, city)
 
@@ -561,6 +599,9 @@ def parse_args():
             "  %(prog)s --source all                 # 爬全部来源\n"
             "  %(prog)s --source wuyou --workers 5   # 爬前程无忧，5并发\n"
             "  %(prog)s --cities 北京 上海 深圳       # 仅指定城市\n"
+            "  %(prog)s --rate 0.15 --kw-cooldown 20 # 更慢更稳（反爬）\n"
+            "  %(prog)s --rest-every 5 --rest-secs 180  # 每5个关键词歇3分钟\n"
+            "  %(prog)s --rest-every 0               # 关闭长休息\n"
             "  %(prog)s --no-randomize               # 关闭指纹随机化\n"
             "  %(prog)s --force                      # 强制重新爬取\n"
             "  %(prog)s --threshold 0.5              # 降低自愈阈值\n"
@@ -576,6 +617,23 @@ def parse_args():
     parser.add_argument("--keywords", nargs="*", help="指定关键词列表")
     parser.add_argument("--pages", type=int, default=5,
                         help="每个关键词每城市爬取页数 (默认 5)")
+    # ── 反爬降速参数 ──
+    parser.add_argument("--rate", type=float, default=DEFAULT_RATE,
+                        help=f"全局令牌桶速率（请求/秒），越小越慢 "
+                             f"(默认 {DEFAULT_RATE}，约每 {1/DEFAULT_RATE:.1f}s 一个请求)")
+    parser.add_argument("--burst", type=int, default=DEFAULT_BURST,
+                        help=f"令牌桶突发容量 (默认 {DEFAULT_BURST})")
+    parser.add_argument("--kw-cooldown", type=float, default=DEFAULT_KW_COOLDOWN,
+                        dest="kw_cooldown",
+                        help=f"关键词之间的基础冷却秒数，含随机抖动 "
+                             f"(默认 {DEFAULT_KW_COOLDOWN})")
+    parser.add_argument("--rest-every", type=int, default=DEFAULT_REST_EVERY,
+                        dest="rest_every",
+                        help=f"每爬 N 个关键词长休息一次，0=关闭 "
+                             f"(默认 {DEFAULT_REST_EVERY})")
+    parser.add_argument("--rest-secs", type=float, default=DEFAULT_REST_SECS,
+                        dest="rest_secs",
+                        help=f"长休息秒数，含随机抖动 (默认 {DEFAULT_REST_SECS})")
     parser.add_argument("--no-randomize", action="store_true",
                         help="关闭 UA/Viewport/Locale 等指纹随机化")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
@@ -605,6 +663,8 @@ def main():
     file_logger.info(f"来源: {args.source} | 并发: {args.workers} | 页数: {args.pages} | "
                      f"阈值: {args.threshold} | "
                      f"随机化: {'开' if not args.no_randomize else '关'}")
+    file_logger.info(f"降速: 速率 {args.rate} 请求/s | 关键词冷却 {args.kw_cooldown}s | "
+                     f"每 {args.rest_every} 个长休息 {args.rest_secs}s")
     if args.force:
         file_logger.info("🔧 强制模式已启用，跳过自愈检查")
 

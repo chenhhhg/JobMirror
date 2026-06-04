@@ -1,127 +1,167 @@
-"""多维分析页面"""
+"""多维分析页面 — 可插拔分析模块中心
+
+核心流程:
+  1. 首屏请求 /analysis/modules → 获取可用模块列表
+  2. 用户勾选想看的模块
+  3. 对每个选中模块调 /analysis/{module_name}?city=&exp_...=
+  4. 按模块名匹配图表组件渲染
+"""
 
 import streamlit as st
-import requests
 import pandas as pd
-
-API = "http://localhost:8000"
-
-
-@st.cache_data(ttl=300)
-def fetch_cities() -> list:
-    try:
-        r = requests.get(f"{API}/dashboard/city-heatmap", timeout=5)
-        if r.status_code == 200:
-            return [item["city"] for item in r.json()]
-    except Exception:
-        pass
-    return []
+from src.frontend.services.api_client import get, health_check
+from src.frontend.components.ui import page_header, api_not_ready, subtitle, state_error
 
 
-@st.cache_data(ttl=300)
-def fetch_overview(city: str = None, industry: str = None,
-                   exp_min: float = None, exp_max: float = None,
-                   education: int = None) -> dict:
-    params = {}
-    if city and city != "全部": params["city"] = city
-    if industry and industry != "全部": params["industry"] = industry
-    if exp_min is not None and exp_min > 0: params["exp_min"] = exp_min
-    if exp_max is not None and exp_max < 30: params["exp_max"] = exp_max
-    if education and education > 0: params["education"] = education
-    try:
-        r = requests.get(f"{API}/analysis/overview", params=params, timeout=10)
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-    return {}
+# ── 模块名 → 图表组件映射 ─────────────────
+def _render_module(module_name: str, result: dict, total: int):
+    """根据模块名渲染对应图表"""
+    from src.frontend.components.charts import bar_chart, scatter_curve
 
+    if module_name == "city_salary":
+        data = result.get("city_rankings", [])
+        if data:
+            subtitle(f"各城市薪资中位数排名（共 {total} 条记录）")
+            fig = bar_chart(data, x_field="city", y_field="median_salary",
+                            title="城市薪资排名", y_label="月薪中位数 (K)")
+            st.plotly_chart(fig, width='stretch')
+
+    elif module_name == "experience_value":
+        curve = result.get("experience_curve", [])
+        if curve:
+            subtitle("经验年限与薪资关系曲线")
+            fig = scatter_curve(curve, x_field="experience_years",
+                                y_field="median_salary", fitted_field="mean_salary",
+                                title="经验-薪资曲线")
+            st.plotly_chart(fig, width='stretch')
+        edu = result.get("education_marginal", [])
+        if edu:
+            subtitle("各学历相对于基准的薪资溢价")
+            fig = bar_chart(edu, x_field="education_label", y_field="marginal_effect",
+                            title="学历边际溢价", y_label="溢价 (K)")
+            st.plotly_chart(fig, width='stretch')
+
+    elif module_name == "industry_premium":
+        ind = result.get("by_industry", [])
+        if ind:
+            subtitle("不同行业薪资中位数对比")
+            fig = bar_chart(ind, x_field="group", y_field="median_salary",
+                            title="行业薪资排行", y_label="月薪中位数 (K)")
+            st.plotly_chart(fig, width='stretch')
+        size = result.get("by_company_size", [])
+        if size:
+            subtitle("公司规模与薪资关系")
+            fig = bar_chart(size, x_field="group", y_field="median_salary",
+                            title="公司规模-薪资分布", y_label="月薪中位数 (K)",
+                            color="#06D6A0")
+            st.plotly_chart(fig, width='stretch')
+
+    elif module_name == "competition":
+        data = result.get("city_job_competition", [])
+        if data:
+            subtitle("不同城市岗位的竞争激烈程度（R 值越高竞争越激烈）")
+            for item in data[:10]:
+                st.markdown(
+                    f"- **{item['city']}** | {item['title']} | "
+                    f"竞争度: {item['supply_level']} | R={item['R']:.2f}")
+            with st.expander("查看完整竞争度排行"):
+                df = pd.DataFrame(data)
+                st.dataframe(df, use_container_width=True, hide_index=True)
+
+    elif module_name == "skill_network":
+        nodes = result.get("nodes", [])
+        edges = result.get("edges", [])
+        premiums = result.get("premiums", [])
+        if nodes and edges:
+            from src.frontend.components.charts import skill_network
+            subtitle("技能共现网络")
+            fig = skill_network(nodes, edges)
+            st.plotly_chart(fig, width='stretch')
+        if premiums:
+            from src.frontend.components.charts import bar_chart as bc
+            top10 = sorted(premiums, key=lambda x: -x["coef"])[:10]
+            fig = bc(top10, x_field="skill", y_field="coef",
+                     title="技能溢价 TOP 10", y_label="溢价 (K)")
+            st.plotly_chart(fig, width='stretch')
+
+
+# ── 页面主体 ───────────────────────
 
 def render_analysis():
-    st.markdown("<h1 style='margin-bottom: 0.3rem;'>📈 多维分析</h1>", unsafe_allow_html=True)
-    st.markdown("<p style='color: #94A3B8; font-size: 0.9rem; margin-bottom: 1.2rem;'>按条件筛选 · 联动展示 · 深入洞察</p>",
-                unsafe_allow_html=True)
+    page_header("📈 多维分析", "按条件筛选 · 动态模块 · 深入洞察")
 
-    from src.frontend.components.charts import bar_chart, scatter_curve, pie_chart, box_plot
-
-    cities = fetch_cities()
-    cities.insert(0, "全部")
-
-    # ── 筛选面板 ──
-    st.markdown('<div class="filter-panel">', unsafe_allow_html=True)
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        selected_city = st.selectbox("🏙️ 城市", cities, index=0)
-    with col2:
-        exp_range = st.slider("📅 经验年数", 0, 20, (0, 20))
-    with col3:
-        edu_map = {"全部": 0, "大专及以上": 2, "本科及以上": 3, "硕士及以上": 4}
-        edu_label = st.selectbox("🎓 学历要求", list(edu_map.keys()), index=2)
-    with col4:
-        st.markdown("<br>", unsafe_allow_html=True)
-        apply = st.button("🔄 应用筛选", type="primary", use_container_width=True)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    # ── 加载数据 ──
-    if apply:
-        st.session_state.analysis_params = {
-            "city": selected_city,
-            "exp_min": exp_range[0],
-            "exp_max": exp_range[1],
-            "education": edu_map[edu_label],
-        }
-
-    params = st.session_state.get("analysis_params", {})
-    data = fetch_overview(**params)
-
-    if not data or data.get("total", 0) == 0:
-        st.info("💡 当前筛选条件下没有数据，请调整筛选条件")
+    ok, _ = health_check()
+    if not ok:
+        api_not_ready()
         return
 
-    total = data.get("total", 0)
-    st.markdown(f"<p style='color: #8D99AE;'>共 <b>{total}</b> 条匹配记录</p>", unsafe_allow_html=True)
+    # ── 获取模块列表 ──
+    modules_data = get("/analysis/modules", ttl=300)
+    modules = modules_data.get("modules", []) if modules_data else []
 
-    # ── 图表行 1 ──
-    col1, col2 = st.columns(2)
+    # ── 筛选面板 ──
+    cities = get("/dashboard/city-heatmap", ttl=300)
+    city_options = ["全部"] + sorted([c["city"] for c in cities]) if cities else ["全部"]
+
+    st.markdown('<div class="filter-panel">', unsafe_allow_html=True)
+    col1, col2, col3 = st.columns([1, 1, 1])
     with col1:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        sd = data.get("salary_distribution", {})
-        salary_df = pd.DataFrame([
-            {"统计量": "最小值", "值": sd.get("min", 0)},
-            {"统计量": "25%", "值": sd.get("25%", 0)},
-            {"统计量": "中位数", "值": sd.get("50%", 0)},
-            {"统计量": "75%", "值": sd.get("75%", 0)},
-            {"统计量": "最大值", "值": sd.get("max", 0)},
-            {"统计量": "均值", "值": sd.get("mean", 0)},
-        ])
-        fig = bar_chart(salary_df.to_dict("records"), x_field="统计量", y_field="值",
-                        title="薪资分布概况", y_label="月薪 (K)")
-        st.plotly_chart(fig, width='stretch')
-        st.markdown('</div>', unsafe_allow_html=True)
-
+        selected_city = st.selectbox("🏙️ 城市", city_options, key="analysis_city")
     with col2:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        edu_data = data.get("education_distribution", [])
-        fig = pie_chart(edu_data, label_field="label", value_field="count",
-                        title="学历分布")
-        st.plotly_chart(fig, width='stretch')
-        st.markdown('</div>', unsafe_allow_html=True)
+        exp_range = st.slider("📅 经验年数", 0, 20, (0, 20), key="analysis_exp")
+    with col3:
+        edu_map = {"全部": None, "大专": 2, "本科": 3, "硕士": 4}
+        edu_labels = list(edu_map.keys())
+        edu_label = st.selectbox("🎓 学历要求", edu_labels, index=2, key="analysis_edu")
 
-    # ── 图表行 2 ──
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        scatter_data = data.get("experience_scatter", [])
-        fig = scatter_curve(scatter_data[:200], x_field="experience_years",
-                            y_field="salary_min_k",
-                            title="经验-薪资散点图")
-        st.plotly_chart(fig, width='stretch')
-        st.markdown('</div>', unsafe_allow_html=True)
+    # 模块选择
+    module_names = [m["name"] for m in modules] if modules else []
 
-    with col2:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        size_data = data.get("company_size_box", [])
-        fig = box_plot(size_data, group_field="company_size",
-                       title="公司规模-薪资分布")
-        st.plotly_chart(fig, width='stretch')
-        st.markdown('</div>', unsafe_allow_html=True)
+    # 模块名 → 可读标题映射
+    MODULE_TITLES = {
+        "city_salary": "🏙️ 城市薪资排行",
+        "competition": "⚔️ 岗位竞争度",
+        "experience_value": "📈 经验-薪资曲线",
+        "industry_premium": "🏭 行业/公司溢价",
+        "skill_network": "🔗 技能网络与溢价",
+    }
+
+    selected_modules = st.multiselect(
+        "📦 选择分析模块",
+        options=module_names,
+        default=module_names,
+        format_func=lambda x: MODULE_TITLES.get(x, x),
+        key="analysis_modules_select",
+    )
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    # ── 构建请求参数 ──
+    params = {
+        "city": selected_city if selected_city != "全部" else None,
+        "exp_min": exp_range[0] if exp_range[0] > 0 else None,
+        "exp_max": exp_range[1] if exp_range[1] < 20 else None,
+        "education": edu_map[edu_label],
+    }
+    params = {k: v for k, v in params.items() if v is not None}
+
+    # ── 渲染每个选中模块 ──
+    for mod_name in selected_modules:
+        mod_title = MODULE_TITLES.get(mod_name, mod_name)
+        st.markdown(f"### {mod_title}")
+
+        data = get(f"/analysis/{mod_name}", params=params, ttl=300)
+        if data:
+            result = data.get("result", {})
+            total = data.get("total_records", 0)
+            if total > 0 and result:
+                _render_module(mod_name, result, total)
+                st.markdown(
+                    f"<p style='color:#94A3B8;font-size:0.75rem;text-align:right;'>"
+                    f"基于 {total} 条记录</p>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.info("💡 当前筛选条件下没有数据，请调整筛选条件")
+        else:
+            state_error(f"/analysis/{mod_name}")
+

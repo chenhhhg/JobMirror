@@ -28,7 +28,6 @@ sys.excepthook = _log_exception
 
 import streamlit as st
 
-API_BASE = "http://localhost:8000"
 
 # ── 页面配置 ───────────────────
 st.set_page_config(
@@ -97,28 +96,43 @@ st.markdown("""
         margin-top: 0.25rem;
     }
 
-    /* ── 导航按钮 ── */
-    div.stButton > button {
-        width: 100%;
-        background: transparent;
-        border: 1px solid rgba(255,255,255,0.08);
-        color: #94A3B8;
-        border-radius: 10px;
-        padding: 0.55rem 1rem;
-        text-align: left;
-        font-size: 0.85rem;
-        font-weight: 500;
-        transition: all 0.2s ease;
-        margin-bottom: 0.25rem;
+    /* ── 导航 radio ── */
+    div[data-testid="stRadio"] > div {
+        gap: 0.15rem;
+        flex-direction: column;
     }
-    div.stButton > button:hover {
-        background: rgba(99, 102, 241, 0.2);
-        border-color: rgba(99, 102, 241, 0.4);
-        color: #E2E8F0;
+    div[data-testid="stRadio"] label {
+        display: flex !important;
+        width: 100% !important;
+        background: transparent !important;
+        border: 1px solid rgba(255,255,255,0.08) !important;
+        border-radius: 10px !important;
+        padding: 0.55rem 1rem !important;
+        color: #94A3B8 !important;
+        font-size: 0.85rem !important;
+        font-weight: 500 !important;
+        transition: all 0.2s ease !important;
+        margin-bottom: 0.15rem !important;
+        cursor: pointer !important;
+        box-sizing: border-box !important;
+    }
+    div[data-testid="stRadio"] label:hover {
+        background: rgba(99, 102, 241, 0.2) !important;
+        border-color: rgba(99, 102, 241, 0.4) !important;
+        color: #E2E8F0 !important;
         transform: translateX(2px);
     }
-    div.stButton > button:active {
-        background: rgba(99, 102, 241, 0.3);
+    /* 隐藏 radio 圆点 */
+    div[data-testid="stRadio"] input[type="radio"] {
+        display: none !important;
+    }
+    /* 选中态 - 利用 aria-checked（Streamlit 使用此属性标记选中项） */
+    div[data-testid="stRadio"] label[aria-checked="true"] {
+        background: rgba(99, 102, 241, 0.25) !important;
+        border-color: rgba(99, 102, 241, 0.5) !important;
+        border-left: 3px solid #818CF8 !important;
+        color: #E2E8F0 !important;
+        font-weight: 600 !important;
     }
 
     /* ── 卡片 ── */
@@ -233,20 +247,42 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+# ── 初始化状态 ───────────────────
+from src.frontend.services.state import init as state_init
+state_init()
+
+from src.frontend.views.dashboard import render_dashboard
+from src.frontend.views.analysis import render_analysis
+from src.frontend.views.skill import render_skill_network
+from src.frontend.views.evaluator import render_evaluator
+
 # ── 侧边栏 ───────────────────
 with st.sidebar:
     st.markdown('<div class="brand"><h1>🔍 职镜</h1><p>薪资分析与职业评估平台</p></div>', unsafe_allow_html=True)
 
     st.markdown("### 导航")
 
-    if st.button("📊  驾驶舱", key="nav_dashboard", use_container_width=True):
-        st.session_state.page = "dashboard"
-    if st.button("📈  多维分析", key="nav_analysis", use_container_width=True):
-        st.session_state.page = "analysis"
-    if st.button("🔗  技能网络", key="nav_skill", use_container_width=True):
-        st.session_state.page = "skill_network"
-    if st.button("💰  薪资评估器", key="nav_evaluator", use_container_width=True):
-        st.session_state.page = "evaluator"
+    # 可扩展：新增页面时只需在此添加
+    NAV_ITEMS = [
+        ("dashboard", "📊  驾驶舱"),
+        ("analysis", "📈  多维分析"),
+        ("skill_network", "🔗  技能网络"),
+        ("evaluator", "💰  薪资评估器"),
+    ]
+    NAV_KEYS = [p for p, _ in NAV_ITEMS]
+    NAV_MAP = dict(NAV_ITEMS)
+
+    current_page = st.session_state.get("app.page", "dashboard")
+    current_idx = NAV_KEYS.index(current_page) if current_page in NAV_KEYS else 0
+    selected = st.radio(
+        "导航菜单",
+        options=NAV_KEYS,
+        format_func=lambda x: NAV_MAP.get(x, x),
+        index=current_idx,
+        key="nav_radio",
+        label_visibility="collapsed",
+    )
+    st.session_state["app.page"] = selected
 
     st.markdown("---")
     st.markdown(
@@ -256,19 +292,13 @@ with st.sidebar:
     )
 
 # ── 页面路由 ───────────────────
-if "page" not in st.session_state:
-    st.session_state.page = "dashboard"
+current_page = st.session_state.get("app.page", "dashboard")
 
-from src.frontend.views.dashboard import render_dashboard
-from src.frontend.views.analysis import render_analysis
-from src.frontend.views.skill import render_skill_network
-from src.frontend.views.evaluator import render_evaluator
-
-if st.session_state.page == "dashboard":
+if current_page == "dashboard":
     render_dashboard()
-elif st.session_state.page == "analysis":
+elif current_page == "analysis":
     render_analysis()
-elif st.session_state.page == "skill_network":
+elif current_page == "skill_network":
     render_skill_network()
-elif st.session_state.page == "evaluator":
+elif current_page == "evaluator":
     render_evaluator()

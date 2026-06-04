@@ -1,6 +1,7 @@
-"""清洗管道主流程：组装所有清洗步骤，输入 CSV 输出 Parquet"""
+"""清洗管道主流程：组装所有清洗步骤，输入 JSON/CSV 输出 Parquet"""
 
 import os
+import json
 import pandas as pd
 from typing import List
 
@@ -10,6 +11,7 @@ from src.cleaning.mapper import map_experience, map_education, map_industry
 from src.cleaning.skill_extractor import SkillExtractor
 from src.cleaning.deduplicator import deduplicate
 from src.cleaning.outlier_filter import filter_by_hard_limit
+from src.cleaning.city_normalizer import normalize_city
 
 
 class CleaningPipeline:
@@ -46,28 +48,36 @@ class CleaningPipeline:
         jobs = [j for j in jobs if j.salary_min_k is not None and j.salary_max_k is not None]
         print(f"  → 薪资解析后: {len(jobs)} 条（移除 {initial_count - len(jobs)} 条无法解析的）")
 
-        # ── 步骤2: 经验 & 学历映射 ──
-        print("[2/6] 映射经验与学历...")
+        # ── 步骤2: 城市标准化 ──
+        print("[2/7] 城市字段标准化...")
+        before = len(set(j.city for j in jobs))
+        for job in jobs:
+            job.city = normalize_city(job.city)
+        after = len(set(j.city for j in jobs))
+        print(f"  → 城市从 {before} 种标准化为 {after} 种")
+
+        # ── 步骤3: 经验 & 学历映射 ──
+        print("[3/7] 映射经验与学历...")
         for job in jobs:
             job.experience_years = map_experience(job.experience)
             job.education_level = map_education(job.education)
             job.industry = map_industry(job.industry_raw)
 
-        # ── 步骤3: 技能提取 ──
-        print("[3/6] 提取技能标签...")
+        # ── 步骤4: 技能提取 ──
+        print("[4/7] 提取技能标签...")
         for job in jobs:
             job.skills = self.skill_extractor.extract_from_job(
                 job.title, job.job_description
             )
 
-        # ── 步骤4: 去重 ──
-        print("[4/6] 去重...")
+        # ── 步骤5: 去重 ──
+        print("[5/7] 去重...")
         pre_dedup = len(jobs)
         jobs = deduplicate(jobs)
         print(f"  → 去重后: {len(jobs)} 条（移除 {pre_dedup - len(jobs)} 条）")
 
-        # ── 步骤5: 异常值过滤 ──
-        print("[5/6] 异常值过滤...")
+        # ── 步骤6: 异常值过滤 ──
+        print("[6/7] 异常值过滤...")
         jobs, hard_removed = filter_by_hard_limit(jobs)
         print(f"  → 硬限制过滤后: {len(jobs)} 条（移除 {hard_removed} 条）")
 
@@ -76,8 +86,8 @@ class CleaningPipeline:
             jobs, iqr_removed = filter_by_iqr(jobs)
             print(f"  → IQR 过滤后: {len(jobs)} 条（移除 {iqr_removed} 条）")
 
-        # ── 步骤6: 转为 DataFrame 并输出 ──
-        print("[6/6] 导出 Parquet...")
+        # ── 步骤7: 转为 DataFrame 并输出 ──
+        print("[7/7] 导出 Parquet...")
         df = self._to_dataframe(jobs)
 
         os.makedirs(output_dir, exist_ok=True)
@@ -165,5 +175,48 @@ def run_pipeline_from_csv(csv_path: str = "data/mock/mock_data.csv",
     return pipeline.run(jobs, output_dir, apply_iqr)
 
 
+def run_pipeline_from_adapted(adapted_dir: str = "data/adapted",
+                                output_dir: str = "data/cleaned",
+                                vocab_path: str = "data/skill_vocab.json",
+                                apply_iqr: bool = False) -> pd.DataFrame:
+    """从合并后的 adapted JSON 文件读取并执行清洗
+
+    读取 data/adapted/*.json，反序列化为 StandardJob 后执行完整清洗管道。
+    """
+    if not os.path.isdir(adapted_dir):
+        raise FileNotFoundError(f"adapted 目录不存在: {adapted_dir}")
+
+    json_files = sorted([
+        f for f in os.listdir(adapted_dir)
+        if f.endswith(".json")
+    ])
+
+    if not json_files:
+        raise FileNotFoundError(f"adapted 目录下没有 JSON 文件: {adapted_dir}")
+
+    all_jobs: List[StandardJob] = []
+    for fname in json_files:
+        fpath = os.path.join(adapted_dir, fname)
+        print(f"加载合并数据: {fname}...")
+        with open(fpath, "r", encoding="utf-8") as f:
+            raw_list = json.load(f)
+        jobs = [StandardJob.from_dict(item) for item in raw_list]
+        all_jobs.extend(jobs)
+        print(f"  → {fname}: {len(jobs)} 条 (累计 {len(all_jobs)} 条)")
+
+    print(f"\n共加载 {len(all_jobs)} 条数据，来源: {len(json_files)} 个文件")
+
+    pipeline = CleaningPipeline(vocab_path)
+    return pipeline.run(all_jobs, output_dir, apply_iqr)
+
+
 if __name__ == "__main__":
-    run_pipeline_from_csv()
+    output_dir = os.environ.get("OUTPUT_DIR", "data/cleaned")
+    adapted_dir = os.environ.get("ADAPTED_DIR", "data/adapted")
+    
+    # 如果有 adapted JSON 则使用，否则 fallback 到 CSV mock
+    if os.path.isdir(adapted_dir) and any(f.endswith(".json") for f in os.listdir(adapted_dir)):
+        run_pipeline_from_adapted(adapted_dir, output_dir)
+    else:
+        csv_path = os.environ.get("CSV_PATH", "data/mock/mock_data.csv")
+        run_pipeline_from_csv(csv_path, output_dir)

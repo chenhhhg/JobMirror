@@ -38,15 +38,20 @@ def evaluate(req: EvaluateRequest):
     if similar.empty:
         raise HTTPException(status_code=404, detail=f"城市 '{req.city}' 暂无数据")
 
-    if _model_loader.is_loaded:
-        result = _evaluate_with_model(req, similar)
-    else:
-        result = _evaluate_statistical(req, similar)
+    # TODO: XGBoost 模型需要基于真实数据重新训练（当前模型在 mock 数据上训练）
+    # 目前使用统计降级方案，后续 retrain 后切换回模型评估
+    result = _evaluate_statistical(req, similar)
 
     # 相似职位列表（两个分支共用）
-    result["similar_jobs"] = similar.head(10)[
+    similar_jobs = similar.head(10)[
         ["title", "company", "salary_min_k", "salary_max_k", "experience_years", "education"]
-    ].to_dict("records")
+    ].copy()
+    # 处理 NaN 值使之 JSON 可序列化
+    similar_jobs["experience_years"] = similar_jobs["experience_years"].fillna(0).astype(float)
+    similar_jobs["salary_min_k"] = similar_jobs["salary_min_k"].fillna(0).astype(float)
+    similar_jobs["salary_max_k"] = similar_jobs["salary_max_k"].fillna(0).astype(float)
+    similar_jobs["education"] = similar_jobs["education"].fillna("").astype(str)
+    result["similar_jobs"] = similar_jobs.to_dict("records")
 
     return result
 
@@ -115,23 +120,23 @@ def _evaluate_statistical(req: EvaluateRequest, similar: pd.DataFrame) -> dict:
         exp_group = similar
 
     salaries = exp_group["salary_min_k"].dropna()
-    predicted_median = round(salaries.median(), 1)
-    p20 = round(salaries.quantile(0.2), 1)
-    p80 = round(salaries.quantile(0.8), 1)
+    predicted_median = _safe_round(salaries.median(), 1)
+    p20 = _safe_round(salaries.quantile(0.2), 1)
+    p80 = _safe_round(salaries.quantile(0.8), 1)
 
     all_salaries = similar["salary_min_k"].dropna().sort_values()
-    percentile = round((all_salaries <= predicted_median).mean() * 100, 1)
-    city_avg = similar["salary_min_k"].mean()
-    competitiveness = round(predicted_median / city_avg * 100, 1) if city_avg else 0
+    percentile = _safe_round((all_salaries <= predicted_median).mean() * 100, 1)
+    city_avg = _safe_round(similar["salary_min_k"].mean(), 1)
+    competitiveness = _safe_round(predicted_median / city_avg * 100, 1) if city_avg and city_avg > 0 else 0
 
-    base = round(salaries.mean(), 1)
+    base = _safe_round(salaries.mean(), 1)
     shap_data = {
         "base_value": base,
         "predicted": predicted_median,
         "features": [
-            {"name": "经验年数", "value": req.experience_years, "contribution": round(predicted_median * 0.3, 1)},
-            {"name": "学历等级", "value": req.education_level, "contribution": round(predicted_median * 0.15, 1)},
-            {"name": "城市", "value": req.city, "contribution": round(predicted_median * 0.2, 1)},
+            {"name": "经验年数", "value": req.experience_years, "contribution": _safe_round(predicted_median * 0.3, 1)},
+            {"name": "学历等级", "value": req.education_level, "contribution": _safe_round(predicted_median * 0.15, 1)},
+            {"name": "城市", "value": req.city, "contribution": _safe_round(predicted_median * 0.2, 1)},
         ],
     }
 
@@ -139,13 +144,20 @@ def _evaluate_statistical(req: EvaluateRequest, similar: pd.DataFrame) -> dict:
         "prediction": {"median": predicted_median, "p20": p20, "p80": p80},
         "market_position": {
             "percentile": percentile,
-            "city_avg_salary": round(city_avg, 1),
+            "city_avg_salary": city_avg,
             "competitiveness_index": competitiveness,
             "level": _competitiveness_level(competitiveness),
         },
         "shap_data": shap_data,
         "model": "statistical",
     }
+
+
+def _safe_round(val, digits=1):
+    """安全四舍五入，处理 NaN/None"""
+    if val is None or (isinstance(val, float) and (val != val)):
+        return 0.0
+    return round(val, digits)
 
 
 def _competitiveness_level(index: float) -> str:

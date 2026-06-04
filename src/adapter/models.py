@@ -42,3 +42,35 @@ class StandardJob:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @staticmethod
+    def from_dict(d: dict) -> "StandardJob":
+        """从字典反序列化为 StandardJob（兼容清洗前后字段）"""
+        skills = d.get("skills", [])
+        if isinstance(skills, str):
+            skills = [s.strip() for s in skills.split(";") if s.strip()]
+        elif not isinstance(skills, list):
+            skills = []
+
+        return StandardJob(
+            title=d.get("title", ""),
+            company=d.get("company", ""),
+            city=d.get("city", ""),
+            district=d.get("district") or None,
+            source=d.get("source", ""),
+            source_url=d.get("source_url", ""),
+            salary_raw=d.get("salary_raw", ""),
+            salary_min_k=d.get("salary_min_k") or d.get("salary_min"),
+            salary_max_k=d.get("salary_max_k") or d.get("salary_max"),
+            industry=d.get("industry", ""),
+            industry_raw=d.get("industry_raw", ""),
+            company_size=d.get("company_size", ""),
+            funding_stage=d.get("funding_stage", ""),
+            experience=d.get("experience", ""),
+            experience_years=d.get("experience_years"),
+            education=d.get("education", ""),
+            education_level=d.get("education_level"),
+            job_description=d.get("job_description", ""),
+            skills=skills,
+            publish_date=d.get("publish_date") or d.get("updatedDate"),
+        )

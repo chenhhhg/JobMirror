@@ -57,19 +57,25 @@ class BrowserSession:
         # 使用持久化 context：cookie 落盘复用，更接近真实用户
         self._context = self._pw.chromium.launch_persistent_context(
             user_data_dir=self.user_data_dir,
-            headless=True,
+            channel="chrome",
+            headless=False,
             args=[
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
-                "--headless=new",
+                "--disable-blink-features=AutomationControlled"
+                # "--headless=new",
             ],
             **fingerprint,
         )
 
         # 应用 Stealth 补丁
+        # 默认会把 navigator.languages 强制成 ('en-US','en')，国内站点易暴露，
+        # 覆盖为 zh-CN。
         try:
             from playwright_stealth import Stealth
-            Stealth().apply_stealth_sync(self._context)
+            Stealth(
+                navigator_languages_override=("zh-CN", "zh"),
+            ).apply_stealth_sync(self._context)
             self.log.debug("  🕵️ Stealth 补丁已应用")
         except ImportError:
             self.log.debug("  ⚠ playwright-stealth 未安装，跳过指纹补丁")

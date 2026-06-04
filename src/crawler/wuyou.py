@@ -42,6 +42,12 @@ NEXT_SELECTORS = [
     ".el-pagination .btn-next",
 ]
 
+# 站内搜索框候选选择器（CSS 优先，XPath 兜底）
+KEYWORD_INPUT_SELECTORS = [
+    "#keywordInput",
+    "//*[@id='keywordInput']",
+]
+
 
 # ── 响应过滤 ──
 
@@ -66,6 +72,9 @@ class WuyouFetcher(BaseCrawler):
         super().__init__(logger=logger, randomize=randomize)
         self.session = session
         self.limiter = limiter
+        # 是否已完成本城市的首次整页导航（过 WAF）。
+        # 首关键词走整页 goto，后续关键词走站内搜索框切换，减少整页导航量。
+        self._opened = False
 
     # ── 主入口 ──
 
@@ -76,30 +85,23 @@ class WuyouFetcher(BaseCrawler):
             return []
 
         page = self.session.page
-
-        # WAF 验证
         search_url = f"{SEARCH_BASE}?keyword={keyword}&jobArea={city_code}"
-        if not self._verify_waf(page, search_url, keyword, city):
-            raise WafBlocked(f"{city}/{keyword}")
 
         all_jobs: List[dict] = []
         seen_ids: set = set()
 
-        # ── 第 1 页：goto 搜索页 → 监听 API 响应 ──
-        try:
-            data = self._capture(
-                page,
-                lambda: page.goto(search_url, wait_until="domcontentloaded", timeout=30000),
-                timeout_ms=20000,
-            )
-            if data:
-                all_jobs.extend(data)
-                seen_ids.update(j.get("jobId", "") for j in data if j.get("jobId"))
-                self.log(f"  [1/{max_pages}] +{len(data)} 条 → 累计 {len(all_jobs)} 条")
-        except WafBlocked:
-            raise
-        except Exception as e:
-            self.log(f"  ⚠ [1/{max_pages}] 首页异常: {e}", level="warning")
+        # ── 第 1 页 ──
+        # 首关键词：整页 goto，同一次导航内完成 WAF 验证 + 捕获第 1 页（合并重复导航）。
+        # 后续关键词：站内搜索框切换，不整页刷新，显著降低整页导航量。
+        if not self._opened:
+            data = self._open_search(page, search_url, keyword, city)
+            self._opened = True
+        else:
+            data = self._switch_keyword(page, keyword, city, search_url)
+
+        added = self._collect(data, all_jobs, seen_ids)
+        if added:
+            self.log(f"  [1/{max_pages}] +{added} 条 → 累计 {len(all_jobs)} 条")
 
         # ── 第 2 页起：点击翻页 ──
         for pg in range(2, max_pages + 1):
@@ -113,54 +115,123 @@ class WuyouFetcher(BaseCrawler):
                 self.log(f"  ⏹️ [{pg}/{max_pages}] 无响应数据，停止翻页")
                 break
 
-            all_jobs.extend(data)
-            seen_ids.update(j.get("jobId", "") for j in data if j.get("jobId"))
-            self.log(f"  [{pg}/{max_pages}] +{len(data)} 条 → 累计 {len(all_jobs)} 条")
+            added = self._collect(data, all_jobs, seen_ids)
+            if added == 0:
+                self.log(f"  ⏹️ [{pg}/{max_pages}] 全为重复数据，停止翻页")
+                break
+            self.log(f"  [{pg}/{max_pages}] +{added} 条 → 累计 {len(all_jobs)} 条")
 
-        # ── 去重 ──
-        unique = [j for j in all_jobs if j.get("jobId") in seen_ids]
-        self.log(f"  🏁 去重完成: {len(all_jobs)} → {len(unique)} 条")
-        return unique
+        self.log(f"  🏁 完成: {len(all_jobs)} 条")
+        return all_jobs
 
-    # ── WAF 验证（真失败） ──
+    @staticmethod
+    def _collect(data: List[dict], all_jobs: List[dict], seen_ids: set) -> int:
+        """按 jobId 去重收集，返回本次新增条数"""
+        added = 0
+        for j in data:
+            jid = j.get("jobId", "")
+            if jid and jid in seen_ids:
+                continue
+            if jid:
+                seen_ids.add(jid)
+            all_jobs.append(j)
+            added += 1
+        return added
 
-    def _verify_waf(self, page: Page, url: str,
-                    keyword: str = "", city: str = "",
-                    timeout: int = 30) -> bool:
-        """导航到搜索页，主动检测 WAF 是否通过
+    # ── 首次进入：整页导航 + WAF + 第 1 页（合并导航） ──
 
-        超时后返回 False（不再 return True 假装通过）。
+    def _open_search(self, page: Page, url: str,
+                     keyword: str = "", city: str = "",
+                     timeout_ms: int = 35000) -> List[dict]:
+        """首次进入城市：单次整页导航内完成 WAF 验证与第 1 页捕获。
+
+        WAF 通过的判据 = 前端真的发出了 search-pc 请求并返回数据；
+        超时无响应且页面无结果元素 → 真失败（截图 + 抛 WafBlocked）。
         """
         self.limiter.acquire()
-        self.log(f"  🛡️ WAF 验证: {url[:80]}...")
-
+        self.log(f"  🛡️ 首次导航 + WAF: {url[:80]}...")
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        except Exception as e:
-            self.log(f"  ⚠ 导航异常（可能是 WAF 页面）: {e}")
+            with page.expect_response(_is_search_api, timeout=timeout_ms) as info:
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                except Exception as e:
+                    self.log(f"  ⚠ 导航异常（可能是 WAF 页面）: {e}")
+            resp = info.value
+        except PlaywrightTimeoutError:
+            # 没等到 API 响应：用结果元素兜底判断 WAF 是否其实已通过
+            if self._waf_element_present(page):
+                self.log("  ⚠ 未捕获首页响应，但页面已渲染，继续翻页", level="warning")
+                return []
+            self.save_screenshot(page, "waf_timeout", keyword, city)
+            self.log("  ❌ WAF 验证失败（超时无响应）", level="error")
+            raise WafBlocked(f"{city}/{keyword}")
+        self.log("  ✅ WAF 通过（首页响应已捕获）")
+        return self._parse_resp(resp)
 
-        self.log(f"  ⏳ 等待元素 '{WAF_SELECTOR}' 出现（最长 {timeout}s）...")
-        for i in range(timeout):
+    # ── 后续关键词：站内搜索框切换（不整页刷新） ──
+
+    def _switch_keyword(self, page: Page, keyword: str, city: str,
+                        fallback_url: str, timeout_ms: int = 20000) -> List[dict]:
+        """站内切换关键词：定位搜索框 → 清空输入 → 回车 → 捕获响应。
+
+        找不到搜索框或无响应时，回退整页导航 `_open_search`。
+        """
+        inp = self._locate(page, KEYWORD_INPUT_SELECTORS)
+        if inp is None:
+            self.log("  ⚠ 未找到搜索框 #keywordInput，回退整页导航", level="warning")
+            return self._open_search(page, fallback_url, keyword, city)
+
+        self.limiter.acquire()
+        self.log(f"  🔁 站内切换关键词: {keyword}")
+        try:
+            with page.expect_response(_is_search_api, timeout=timeout_ms) as info:
+                inp.click()
+                inp.fill("")
+                time.sleep(random.uniform(0.2, 0.5))
+                inp.fill(keyword)
+                time.sleep(random.uniform(0.3, 0.7))
+                page.keyboard.press("Enter")
+            resp = info.value
+        except PlaywrightTimeoutError:
+            # 可能 WAF 二次挑战，或搜索未触发请求
+            if not self._waf_element_present(page):
+                self.save_screenshot(page, "switch_waf", keyword, city)
+                self.log("  ❌ 站内切换后 WAF 拦截", level="error")
+                raise WafBlocked(f"{city}/{keyword}")
+            self.log("  ⚠ 站内切换无响应，回退整页导航", level="warning")
+            return self._open_search(page, fallback_url, keyword, city)
+        return self._parse_resp(resp)
+
+    # ── 辅助 ──
+
+    def _locate(self, page: Page, selectors: List[str], timeout: int = 3000):
+        """按候选选择器（CSS / XPath）依次定位首个可见元素"""
+        for sel in selectors:
             try:
-                count = page.evaluate(
-                    f"document.querySelectorAll('{WAF_SELECTOR}').length"
-                )
-                if count >= 1:
-                    self.log(f"  ✅ WAF 通过 (耗时 {i+1}s)")
-                    return True
+                el = page.wait_for_selector(sel, timeout=timeout)
+                if el and el.is_visible():
+                    return el
             except Exception:
-                pass
+                continue
+        return None
 
-            if i > 0 and i % 5 == 0:
-                self.save_screenshot(page, f"waf_wait_{i}s", keyword, city)
+    def _waf_element_present(self, page: Page) -> bool:
+        """页面是否已出现结果元素（WAF 实际已通过的旁证）"""
+        try:
+            return page.evaluate(
+                f"document.querySelectorAll('{WAF_SELECTOR}').length"
+            ) >= 1
+        except Exception:
+            return False
 
-            time.sleep(1)
-
-        # 超时 → 真失败
-        self.save_screenshot(page, "waf_timeout", keyword, city)
-        self.log(f"  ❌ WAF 验证超时 {timeout}s，元素 '{WAF_SELECTOR}' 未出现",
-                 level="error")
-        return False
+    @staticmethod
+    def _parse_resp(resp) -> List[dict]:
+        """从响应对象解析 job 列表"""
+        try:
+            text = resp.text()
+            return _parse_search_json(json.loads(text)) if text else []
+        except Exception:
+            return []
 
     # ── 响应捕获 ──
 
@@ -199,19 +270,10 @@ class WuyouFetcher(BaseCrawler):
         """
         # 1. 滚动到底，触发分页控件渲染
         page.mouse.wheel(0, 20000)
-        time.sleep(random.uniform(0.4, 0.9))
+        time.sleep(random.uniform(1.4, 1.3))
 
         # 2. 定位"下一页"按钮
-        btn = None
-        for sel in NEXT_SELECTORS:
-            try:
-                cand = page.wait_for_selector(sel, timeout=3000)
-                if cand and cand.is_visible():
-                    btn = cand
-                    break
-            except Exception:
-                continue
-
+        btn = self._locate(page, NEXT_SELECTORS)
         if btn is None:
             self.log(f"  ⚠ 未找到翻页按钮", level="debug")
             return []

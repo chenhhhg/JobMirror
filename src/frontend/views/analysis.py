@@ -38,8 +38,8 @@ def fetch_overview(city: str = None, industry: str = None,
 
 
 def render_analysis():
-    st.markdown("<h1 style='margin-bottom: 0.5rem;'>📈 多维分析</h1>", unsafe_allow_html=True)
-    st.markdown("<p style='color: #8D99AE; margin-bottom: 1.5rem;'>按条件筛选 · 联动展示 · 深入洞察</p>",
+    st.markdown("<h1 style='margin-bottom: 0.3rem;'>📈 多维分析</h1>", unsafe_allow_html=True)
+    st.markdown("<p style='color: #94A3B8; font-size: 0.9rem; margin-bottom: 1.2rem;'>按条件筛选 · 联动展示 · 深入洞察</p>",
                 unsafe_allow_html=True)
 
     from src.frontend.components.charts import bar_chart, scatter_curve, pie_chart, box_plot
@@ -59,7 +59,7 @@ def render_analysis():
         edu_label = st.selectbox("🎓 学历要求", list(edu_map.keys()), index=2)
     with col4:
         st.markdown("<br>", unsafe_allow_html=True)
-        apply = st.button("🔄 应用筛选", width='stretch', type="primary")
+        apply = st.button("🔄 应用筛选", type="primary", use_container_width=True)
     st.markdown('</div>', unsafe_allow_html=True)
 
     # ── 加载数据 ──

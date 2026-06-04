@@ -29,8 +29,8 @@ def fetch_skill_detail(skill: str) -> dict:
 
 
 def render_skill_network():
-    st.markdown("<h1 style='margin-bottom: 0.5rem;'>🔗 技能需求网络</h1>", unsafe_allow_html=True)
-    st.markdown("<p style='color: #8D99AE; margin-bottom: 1.5rem;'>技能共现关系 · 市场溢价 · 需求热度</p>",
+    st.markdown("<h1 style='margin-bottom: 0.3rem;'>🔗 技能需求网络</h1>", unsafe_allow_html=True)
+    st.markdown("<p style='color: #94A3B8; font-size: 0.9rem; margin-bottom: 1.2rem;'>技能共现关系 · 市场溢价 · 需求热度</p>",
                 unsafe_allow_html=True)
 
     from src.frontend.components.charts import skill_network, bar_chart

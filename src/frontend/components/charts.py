@@ -385,7 +385,6 @@ def skill_network(nodes: List[dict], edges: List[dict],
         title=dict(text="<b>技能共现网络</b>", font_size=16),
         width=width,
         height=height,
-        hovermode="closest",
     )
     fig.update_xaxes(showticklabels=False, showgrid=False, zeroline=False)
     fig.update_yaxes(showticklabels=False, showgrid=False, zeroline=False)
@@ -433,7 +432,7 @@ def shap_waterfall(shap_data: dict, max_features: int = 10) -> go.Figure:
     fig.add_vline(x=base, line=dict(color=COLORS["muted"], width=1, dash="dash"))
 
     fig.update_layout(
-        **THEME_LAYOUT,
+        **{k: v for k, v in THEME_LAYOUT.items() if k != "margin"},
         title=dict(text=f"<b>薪资影响因素</b> (预测: {predicted:.1f}K)", font_size=14),
         xaxis_title=f"贡献值 (K)  基线: {base:.1f}K",
         height=max(200, 30 * len(features) + 80),

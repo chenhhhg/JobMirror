@@ -30,11 +30,11 @@ def fetch_skills() -> list:
 
 
 def render_evaluator():
-    st.markdown("<h1 style='margin-bottom: 0.5rem;'>💰 薪资评估器</h1>", unsafe_allow_html=True)
-    st.markdown("<p style='color: #8D99AE; margin-bottom: 1.5rem;'>输入你的条件，获取精准薪资预测与市场定位</p>",
+    st.markdown("<h1 style='margin-bottom: 0.3rem;'>💰 薪资评估器</h1>", unsafe_allow_html=True)
+    st.markdown("<p style='color: #94A3B8; font-size: 0.9rem; margin-bottom: 1.2rem;'>输入你的条件，获取精准薪资预测与市场定位</p>",
                 unsafe_allow_html=True)
 
-    from src.frontend.components.charts import market_position_bar, shap_waterfall, bar_chart
+    from src.frontend.components.charts import market_position_bar, shap_waterfall
 
     cities = fetch_cities()
     skills = fetch_skills()
@@ -60,13 +60,15 @@ def render_evaluator():
                                      format_func=lambda x: edu_map[x],
                                      index=2, key="eval_edu")
 
+        # 只保留 options 中实际存在的默认技能
+        default_skills = [s for s in ["Python", "SQL"] if s in skills]
         selected_skills = st.multiselect("🛠️ 掌握技能", skills,
-                                         default=["Python", "MySQL"],
+                                         default=default_skills,
                                          key="eval_skills",
                                          placeholder="搜索或选择技能...")
 
         st.markdown("<br>", unsafe_allow_html=True)
-        evaluate = st.button("🚀 开始评估", width='stretch', type="primary")
+        evaluate = st.button("🚀 开始评估", use_container_width=True, type="primary")
         st.markdown('</div>', unsafe_allow_html=True)
 
     # ── 右侧结果 ──

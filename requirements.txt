@@ -36,3 +36,5 @@ httpx==0.27.0
 
 # Utility
 python-multipart==0.0.9
+
+playwright-stealth

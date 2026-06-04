@@ -8,6 +8,7 @@ import random
 import time
 import json
 import functools
+import threading
 import logging
 from typing import Callable, Any, Optional
 
@@ -166,6 +167,30 @@ def random_color_scheme() -> str:
     return random.choice(COLOR_SCHEMES)
 
 
+def build_fingerprint_args(randomize: bool = True) -> dict:
+    """返回 launch_persistent_context 的指纹参数（不含 proxy）
+
+    供 BrowserSession 使用，复用本模块已有的随机化函数。
+    """
+    if not randomize:
+        return {
+            "user_agent": _USER_AGENTS[0],
+            "viewport": {"width": 1920, "height": 1080},
+            "locale": "zh-CN",
+            "timezone_id": "Asia/Shanghai",
+        }
+    return {
+        "user_agent": random_user_agent(),
+        "viewport": random_viewport(),
+        "locale": random_locale(),
+        "timezone_id": random_timezone(),
+        "color_scheme": random_color_scheme(),
+        "extra_http_headers": {
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        },
+    }
+
+
 # ═══════════════════════════════════════
 # Playwright 上下文工厂
 # ═══════════════════════════════════════
@@ -262,6 +287,41 @@ class RateLimiter:
 
     def reset(self):
         self._last_request_time = 0
+
+
+class TokenBucket:
+    """进程级线程安全令牌桶限速器（所有 worker 共享一个实例）
+
+    用法:
+        limiter = TokenBucket(rate_per_sec=0.5, burst=1)  # 每 2 秒 1 个
+        limiter.acquire()
+    """
+
+    def __init__(self, rate_per_sec: float = 0.5, burst: int = 1):
+        """
+        Args:
+            rate_per_sec: 每秒补充的令牌数（即 QPS）
+            burst: 最大突发令牌数
+        """
+        self._rate = rate_per_sec
+        self._burst = burst
+        self._tokens = float(burst)
+        self._ts = time.monotonic()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        """获取一个令牌（阻塞直到可用）"""
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._ts
+            self._tokens = min(self._burst, self._tokens + elapsed * self._rate)
+            self._ts = now
+            if self._tokens < 1:
+                wait = (1 - self._tokens) / self._rate
+                time.sleep(wait)
+                self._tokens = 0.0
+            else:
+                self._tokens -= 1
 
 
 # ═══════════════════════════════════════

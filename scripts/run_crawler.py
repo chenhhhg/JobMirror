@@ -1,11 +1,13 @@
-"""爬虫运行脚本 — 城市级并发 + 细粒度写入 + 完整日志
+"""爬虫运行脚本 — 三层架构调度层（Layer 2）
+
+每 worker 线程独立 BrowserSession（Layer 1），调用 Fetcher（Layer 3）。
+全局 TokenBucket 限速，所有 worker 共享。
 
 用法:
   python scripts/run_crawler.py                         # 默认：爬 BOSS + 合并
   python scripts/run_crawler.py --source all             # 爬全部来源
   python scripts/run_crawler.py --workers 5              # 5 个城市并发
   python scripts/run_crawler.py --cities 北京 上海 深圳   # 仅指定城市
-  python scripts/run_crawler.py --proxy http://127.0.0.1:1080   # 使用代理
   python scripts/run_crawler.py --force                  # 强制重新爬取
   python scripts/run_crawler.py --no-randomize           # 关闭指纹随机化
   python scripts/run_crawler.py --threshold 0.5          # 降低自愈阈值
@@ -13,13 +15,12 @@
   python scripts/run_crawler.py --no-merge               # 只爬不合并
   
 示例：
-  python run_crawler.py --source wuyou --delay 1 --workers 3
+  python run_crawler.py --source wuyou --workers 3
 """
 
 import os
 import sys
 import json
-import time
 import queue
 import logging
 import argparse
@@ -247,89 +248,126 @@ def run_merge(source: str, console, file_logger=None, adapter=None) -> Optional[
     return output_path
 
 
+# 全局令牌桶限速器（所有 worker 共享）
+_global_limiter = None
+
+
+def get_limiter(rate_per_sec: float = 0.5, burst: int = 1):
+    """获取全局令牌桶单例"""
+    global _global_limiter
+    if _global_limiter is None:
+        from src.crawler.utils import TokenBucket
+        _global_limiter = TokenBucket(rate_per_sec=rate_per_sec, burst=burst)
+    return _global_limiter
+
+
 # ═══════════════════════════════════════
 # 城市级爬虫工作函数
 # ═══════════════════════════════════════
 
 def crawl_city(source: str, city: str, keywords: List[str],
-               pages: int, delay: float, threshold: float,
-               proxy: Optional[str], randomize: bool,
+               pages: int, threshold: float,
+               randomize: bool,
                progress_callback: Callable) -> dict:
     """单个城市所有关键词的爬取任务（跑在同一线程）
+
+    每个 worker 线程内独立：
+    1. 创建并启动 BrowserSession
+    2. 创建对应 Fetcher（Layer 3）
+    3. 逐关键词爬取 + 写入碎片文件
+    4. 关闭 BrowserSession
 
     Returns:
         {keyword: count} 统计字典
     """
-    from src.crawler.wuyou import WuyouCrawler
-    from src.crawler.zhipin import ZhipinCrawler
+    from src.crawler.browser_session import BrowserSession
+    from src.crawler.wuyou import WuyouFetcher
+    from src.crawler.zhipin import ZhipinFetcher
     from src.adapter.wuyou_adapter import WuyouAdapter
     from src.adapter.zhipin_adapter import ZhipinAdapter
 
     log = logging.getLogger("crawler")
 
+    # 创建线程内独立浏览器
+    session = BrowserSession(
+        randomize=randomize,
+        logger=log,
+    )
+
+    try:
+        session.start()
+    except Exception as e:
+        log.error(f"  ❌ 浏览器启动失败: {e}", exc_info=True)
+        return {}
+
+    # 创建 Fetcher + Adapter
+    limiter = get_limiter()
     if source == "wuyou":
-        crawler = WuyouCrawler(delay=delay, logger=log,
-                               proxy=proxy, randomize=randomize)
+        fetcher = WuyouFetcher(session=session, limiter=limiter,
+                               logger=log, randomize=randomize)
         adapter = WuyouAdapter()
     elif source == "zhipin":
-        crawler = ZhipinCrawler(delay=delay, logger=log,
-                                proxy=proxy, randomize=randomize)
+        fetcher = ZhipinFetcher(session=session, limiter=limiter,
+                                logger=log, randomize=randomize)
         adapter = ZhipinAdapter()
     else:
+        session.close()
         return {}
 
     stats = {}
-    for keyword in keywords:
-        frag_path = keyword_fragment_path(source, city, keyword)
-        if not should_re_crawl(frag_path, pages, threshold, source, log):
-            progress_callback(0)
-            continue
-
-        log.info(f"🚀 START | {source}/{city}/{keyword}  → 爬取 {pages} 页")
-        try:
-            raw_jobs = crawler.crawl(keyword, city, max_pages=pages)
-            if not raw_jobs:
-                log.info(f"⏹️ END  | {source}/{city}/{keyword}  → 无数据")
-                stats[keyword] = 0
+    try:
+        for keyword in keywords:
+            frag_path = keyword_fragment_path(source, city, keyword)
+            if not should_re_crawl(frag_path, pages, threshold, source, log):
                 progress_callback(0)
                 continue
 
-            adapted = []
-            for j in raw_jobs:
-                try:
-                    adapted.append(adapter.adapt(j))
-                except Exception:
-                    pass
+            log.info(f"🚀 START | {source}/{city}/{keyword}  → 爬取 {pages} 页")
+            try:
+                raw_jobs = fetcher.crawl(keyword, city, max_pages=pages)
+                if not raw_jobs:
+                    log.info(f"⏹️ END  | {source}/{city}/{keyword}  → 无数据")
+                    stats[keyword] = 0
+                    progress_callback(0)
+                    continue
 
-            if not adapted:
-                log.info(f"⏹️ END  | {source}/{city}/{keyword}  → 适配后为空")
-                stats[keyword] = 0
+                # 适配
+                adapted = []
+                for j in raw_jobs:
+                    try:
+                        adapted.append(adapter.adapt(j))
+                    except Exception:
+                        pass
+
+                if not adapted:
+                    log.info(f"⏹️ END  | {source}/{city}/{keyword}  → 适配后为空")
+                    stats[keyword] = 0
+                    progress_callback(0)
+                    continue
+
+                # 关键词级去重
+                seen = set()
+                unique = []
+                for a in adapted:
+                    key = (a.title, a.company, a.salary_raw)
+                    if key not in seen:
+                        seen.add(key)
+                        unique.append(a)
+
+                # 写碎片文件
+                dict_list = [j.to_dict() for j in unique]
+                save_keyword_result(dict_list, source, city, keyword)
+                stats[keyword] = len(unique)
+                log.info(f"✅ DONE | {source}/{city}/{keyword}  → {len(unique)} 条 → data/raw/{source}/{city}/{keyword}.json")
+                progress_callback(len(unique))
+
+            except Exception as e:
+                log.error(f"❌ FAIL | {source}/{city}/{keyword}  → {e}")
+                stats[keyword] = -1
                 progress_callback(0)
                 continue
-
-            # 关键词级去重
-            seen = set()
-            unique = []
-            for a in adapted:
-                key = (a.title, a.company, a.salary_raw)
-                if key not in seen:
-                    seen.add(key)
-                    unique.append(a)
-
-            # 写碎片文件
-            dict_list = [j.to_dict() for j in unique]
-            save_keyword_result(dict_list, source, city, keyword)
-            stats[keyword] = len(unique)
-            log.info(f"✅ DONE | {source}/{city}/{keyword}  → {len(unique)} 条 → data/raw/{source}/{city}/{keyword}.json")
-            progress_callback(len(unique))
-
-            time.sleep(delay)
-
-        except Exception as e:
-            log.error(f"❌ FAIL | {source}/{city}/{keyword}  → {e}")
-            stats[keyword] = -1
-            progress_callback(0)
-            continue
+    finally:
+        session.close()
 
     return stats
 
@@ -410,11 +448,11 @@ def run_live_display(sources: List[str], cities_to_crawl: List[str],
 
                 future_map = {}
                 for (src, city), kws in source_groups.items():
-                    actual_pages, actual_delay = _resolve_source_params(src, args)
+                    actual_pages = _resolve_source_pages(src, args)
                     future = executor.submit(
                         crawl_city, src, city, kws,
-                        actual_pages, actual_delay, args.threshold,
-                        args.proxy, not args.no_randomize,
+                        actual_pages, args.threshold,
+                        not args.no_randomize,
                         make_callback(src, city),
                     )
                     future_map[future] = (src, city)
@@ -502,11 +540,11 @@ def _resolve_keywords(source, keywords_to_crawl):
     return keywords_to_crawl
 
 
-def _resolve_source_params(source, args):
-    """返回 (pages, delay)"""
+def _resolve_source_pages(source, args):
+    """按来源返回实际页数"""
     if source == "zhipin":
-        return min(args.pages, 2), max(args.delay, 8.0)
-    return args.pages, args.delay
+        return min(args.pages, 2)
+    return args.pages
 
 
 # ═══════════════════════════════════════
@@ -523,8 +561,7 @@ def parse_args():
             "  %(prog)s --source all                 # 爬全部来源\n"
             "  %(prog)s --source wuyou --workers 5   # 爬前程无忧，5并发\n"
             "  %(prog)s --cities 北京 上海 深圳       # 仅指定城市\n"
-            "  %(prog)s --proxy http://127.0.0.1:1080  # 使用代理\n"
-            "  %(prog)s --no-randomize               # 关闭指纹随机化（更低调）\n"
+            "  %(prog)s --no-randomize               # 关闭指纹随机化\n"
             "  %(prog)s --force                      # 强制重新爬取\n"
             "  %(prog)s --threshold 0.5              # 降低自愈阈值\n"
             "  %(prog)s --merge-only                 # 仅合并已有碎片\n"
@@ -539,11 +576,6 @@ def parse_args():
     parser.add_argument("--keywords", nargs="*", help="指定关键词列表")
     parser.add_argument("--pages", type=int, default=5,
                         help="每个关键词每城市爬取页数 (默认 5)")
-    parser.add_argument("--delay", type=float, default=5.0,
-                        help="请求间隔秒数 (默认 5.0)")
-    parser.add_argument("--proxy", type=str, default=None,
-                        help="代理 URL（如 http://user:pass@host:port），"
-                             "不传则自动从代理池(data/proxies.json) 选取")
     parser.add_argument("--no-randomize", action="store_true",
                         help="关闭 UA/Viewport/Locale 等指纹随机化")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
@@ -571,9 +603,8 @@ def main():
     file_logger = setup_file_logger(log_source)
     file_logger.info("职镜 - 数据采集系统")
     file_logger.info(f"来源: {args.source} | 并发: {args.workers} | 页数: {args.pages} | "
-                     f"间隔: {args.delay}s | 阈值: {args.threshold} | "
-                     f"随机化: {'开' if not args.no_randomize else '关'} | "
-                     f"代理: {args.proxy or '池选'}")
+                     f"阈值: {args.threshold} | "
+                     f"随机化: {'开' if not args.no_randomize else '关'}")
     if args.force:
         file_logger.info("🔧 强制模式已启用，跳过自愈检查")
 

@@ -1,24 +1,27 @@
-"""前程无忧爬虫：Playwright + API 监听 + 点击翻页
+"""前程无忧爬虫（Layer 3）：Response 监听 + 点击翻页
 
 流程：
-1. crawl() 管理浏览器生命周期，打开一次浏览器
-2. 全局 on_response 监听 /api/job/search-pc，解析 JSON
-3. 第1页：URL 导航 → on_response 自然捕获数据
-4. 第2页起：点击"下一页"按钮 → on_response 自然捕获数据
-5. 最终基于 jobId 去重
+1. goto 搜索页 HTML（前端自动构造 API 请求）
+2. expect_response 监听 /api/job/search-pc 响应 → 第 1 页
+3. 点击"下一页"按钮 → expect_response → 第 2 页起
+4. 基于 jobId 去重后返回
 """
 
 import time
 import json
+import random
 import logging
-from typing import List, Optional
-from urllib.parse import urlencode
+from typing import List, Optional, Callable
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Page
+from playwright._impl._errors import TimeoutError as PlaywrightTimeoutError
 
-from .base import BaseCrawler
-from .utils import RateLimiter
+from .base import BaseCrawler, WafBlocked
+from .browser_session import BrowserSession
+from .utils import TokenBucket
 
+
+# ── 常量 ──
 
 CITY_CODES = {
     "北京": "010000", "上海": "020000", "广州": "030200", "深圳": "040000",
@@ -29,164 +32,219 @@ CITY_CODES = {
 
 SEARCH_BASE = "https://we.51job.com/pc/search"
 
-NEXT_PAGE_SELECTORS = [
-    "#app > div > div.post.search-bg > div > div > div.search-containter > div.j_result > div > div:nth-child(2) > div > div.bottom-page > div > div > div > button.btn-next",
+# WAF 验证通过后应出现的元素
+WAF_SELECTOR = ".joblist-item"
+
+# 翻页按钮候选选择器
+NEXT_SELECTORS = [
     "button.btn-next",
     "button:has-text('下一页')",
+    ".el-pagination .btn-next",
 ]
 
-WAIT_TIME = 1000 # 1s
+
+# ── 响应过滤 ──
+
+def _is_search_api(resp) -> bool:
+    """判断是否为搜索 API 响应（多重过滤避免误抓）"""
+    return (
+        "/api/job/search-pc" in resp.url
+        and resp.request.method.upper() == "GET"
+        and resp.status == 200
+        and "json" in (resp.headers.get("content-type", "").lower())
+    )
 
 
-class WuyouCrawler(BaseCrawler):
-    """前程无忧爬虫"""
+# ── WuyouFetcher ──
 
-    def __init__(self, delay: float = 5.0, max_retries: int = 3,
-                 logger: logging.Logger = None,
-                 proxy: Optional[str] = None,
+class WuyouFetcher(BaseCrawler):
+    """前程无忧爬虫（Response 监听 + 点击翻页）"""
+
+    def __init__(self, session: BrowserSession, limiter: TokenBucket,
+                 logger: Optional[logging.Logger] = None,
                  randomize: bool = True):
-        super().__init__(delay, max_retries, logger, proxy, randomize)
-        self.rate_limiter = RateLimiter(min_interval=delay)
+        super().__init__(logger=logger, randomize=randomize)
+        self.session = session
+        self.limiter = limiter
 
-    @staticmethod
-    def _build_search_url(keyword: str, city_code: str) -> str:
-        params = {"keyword": keyword, "jobArea": city_code}
-        return f"{SEARCH_BASE}?{urlencode(params)}"
-
-    def fetch_list(self, keyword: str, city: str, page: int = 1) -> List[dict]:
-        """单页测试用，不参与翻页流程"""
-        city_code = CITY_CODES.get(city, "")
-        if not city_code:
-            return []
-        url = self._build_search_url(keyword, city_code)
-        self.rate_limiter.wait()
-        with sync_playwright() as p:
-            browser, ctx = self.new_browser_context(p)
-            page = ctx.new_page()
-            captured = []
-            page.on("response", lambda resp: (
-                captured.extend(_parse_search_json(resp.text(), "wuyou"))
-                if "/api/job/search-pc" in resp.url
-                   and resp.request.method.upper() == "GET"
-                   and "json" in resp.headers.get("content-type", "").lower()
-                else None
-            ))
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_timeout(WAIT_TIME)
-            except Exception as e:
-                self.log(f"  ⚠ 异常: {e}", level="warning")
-            browser.close()
-        return captured
-
-    def fetch_detail(self, url: str) -> Optional[dict]:
-        return None
+    # ── 主入口 ──
 
     def crawl(self, keyword: str, city: str, max_pages: int = 10) -> List[dict]:
-        """爬取指定城市/关键词的多页数据"""
         city_code = CITY_CODES.get(city, "")
         if not city_code:
+            self.log(f"  ⚠ 未知城市: {city}", level="warning")
             return []
 
-        url = self._build_search_url(keyword, city_code)
+        page = self.session.page
+
+        # WAF 验证
+        search_url = f"{SEARCH_BASE}?keyword={keyword}&jobArea={city_code}"
+        if not self._verify_waf(page, search_url, keyword, city):
+            raise WafBlocked(f"{city}/{keyword}")
+
         all_jobs: List[dict] = []
+        seen_ids: set = set()
 
-        with sync_playwright() as p:
-            browser, ctx = self.new_browser_context(p)
-            pw_page = ctx.new_page()
+        # ── 第 1 页：goto 搜索页 → 监听 API 响应 ──
+        try:
+            data = self._capture(
+                page,
+                lambda: page.goto(search_url, wait_until="domcontentloaded", timeout=30000),
+                timeout_ms=20000,
+            )
+            if data:
+                all_jobs.extend(data)
+                seen_ids.update(j.get("jobId", "") for j in data if j.get("jobId"))
+                self.log(f"  [1/{max_pages}] +{len(data)} 条 → 累计 {len(all_jobs)} 条")
+        except WafBlocked:
+            raise
+        except Exception as e:
+            self.log(f"  ⚠ [1/{max_pages}] 首页异常: {e}", level="warning")
 
-            # 全局监听：所有页面的 API 响应都走同一个回调
-            def on_response(response):
-                if "/api/job/search-pc" in response.url and response.request.method.upper() == "GET":
-                    try:
-                        if "json" in response.headers.get("content-type", "").lower():
-                            all_jobs.extend(_parse_search_json(response.text(), "wuyou"))
-                    except Exception as e:
-                        self.log(f"  ⚠ 解析 API 响应失败: {e}", level="warning")
-
-            pw_page.on("response", on_response)
-
-            # ═══════════════════════
-            # 第1页：URL 导航
-            # ═══════════════════════
-            self.rate_limiter.wait()
-            self.log(f"  [1/{max_pages}] 导航至: {url}")
+        # ── 第 2 页起：点击翻页 ──
+        for pg in range(2, max_pages + 1):
             try:
-                pw_page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                pw_page.wait_for_timeout(WAIT_TIME)
-                self.log(f"  [1/{max_pages}] 响应 → 累计 {len(all_jobs)} 条")
+                data = self._click_next(page, keyword, city, pg)
             except Exception as e:
-                self.log(f"  [1/{max_pages}] ⚠ 加载异常: {e}", level="warning")
-                self.save_screenshot(pw_page, "page1_load_error", keyword, city, 1)
+                self.log(f"  ⚠ [{pg}/{max_pages}] 翻页异常: {e}", level="warning")
+                break
 
-            # ═══════════════════════
-            # 第2页起：点击翻页
-            # ═══════════════════════
-            for page_num in range(2, max_pages + 1):
-                self.log(f"  [{page_num}/{max_pages}] 点击翻页...")
-                prev_count = len(all_jobs)
+            if not data:
+                self.log(f"  ⏹️ [{pg}/{max_pages}] 无响应数据，停止翻页")
+                break
 
-                next_btn = None
-                for selector in NEXT_PAGE_SELECTORS:
-                    try:
-                        btn = pw_page.wait_for_selector(selector, timeout=3000)
-                        if btn and btn.is_enabled():
-                            next_btn = btn
-                            break
-                    except Exception:
-                        continue
+            all_jobs.extend(data)
+            seen_ids.update(j.get("jobId", "") for j in data if j.get("jobId"))
+            self.log(f"  [{pg}/{max_pages}] +{len(data)} 条 → 累计 {len(all_jobs)} 条")
 
-                if not next_btn:
-                    self.log(f"  ⏹️ 停止：找不到可点的下一页按钮")
-                    self.save_screenshot(pw_page, "no_next_btn", keyword, city, page_num)
-                    break
-
-                try:
-                    next_btn.click()
-
-                    pw_page.wait_for_timeout(WAIT_TIME)
-
-                    if len(all_jobs) == prev_count:
-                        self.log(f"  [{page_num}/{max_pages}] ⏹️ 无新数据，可能已到最后一页")
-                        self.save_screenshot(pw_page, "zero_records", keyword, city, page_num)
-                        break
-                    self.log(f"  [{page_num}/{max_pages}] +{len(all_jobs) - prev_count} 条 → 累计 {len(all_jobs)} 条")
-                except Exception as e:
-                    self.log(f"  [{page_num}/{max_pages}] ⚠ 翻页异常: {e}", level="warning")
-                    self.save_screenshot(pw_page, "click_error", keyword, city, page_num)
-                    break
-
-                time.sleep(self.delay)
-
-            browser.close()
-
-        # 基于 jobId 去重
-        seen = set()
-        unique = []
-        for j in all_jobs:
-            jid = j.get("jobId", "")
-            if jid and jid not in seen:
-                seen.add(jid)
-                unique.append(j)
-
+        # ── 去重 ──
+        unique = [j for j in all_jobs if j.get("jobId") in seen_ids]
         self.log(f"  🏁 去重完成: {len(all_jobs)} → {len(unique)} 条")
-        if len(unique) == 0:
-            self.log(f"  ⚠ 注意：最终有效数据为 0，可能爬取被反爬机制拦截")
         return unique
 
+    # ── WAF 验证（真失败） ──
 
-# ═══════════════════════════════════════
-# JSON 解析
-# ═══════════════════════════════════════
+    def _verify_waf(self, page: Page, url: str,
+                    keyword: str = "", city: str = "",
+                    timeout: int = 30) -> bool:
+        """导航到搜索页，主动检测 WAF 是否通过
 
-def _parse_search_json(text: str, source: str = "wuyou") -> List[dict]:
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
+        超时后返回 False（不再 return True 假装通过）。
+        """
+        self.limiter.acquire()
+        self.log(f"  🛡️ WAF 验证: {url[:80]}...")
+
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            self.log(f"  ⚠ 导航异常（可能是 WAF 页面）: {e}")
+
+        self.log(f"  ⏳ 等待元素 '{WAF_SELECTOR}' 出现（最长 {timeout}s）...")
+        for i in range(timeout):
+            try:
+                count = page.evaluate(
+                    f"document.querySelectorAll('{WAF_SELECTOR}').length"
+                )
+                if count >= 1:
+                    self.log(f"  ✅ WAF 通过 (耗时 {i+1}s)")
+                    return True
+            except Exception:
+                pass
+
+            if i > 0 and i % 5 == 0:
+                self.save_screenshot(page, f"waf_wait_{i}s", keyword, city)
+
+            time.sleep(1)
+
+        # 超时 → 真失败
+        self.save_screenshot(page, "waf_timeout", keyword, city)
+        self.log(f"  ❌ WAF 验证超时 {timeout}s，元素 '{WAF_SELECTOR}' 未出现",
+                 level="error")
+        return False
+
+    # ── 响应捕获 ──
+
+    def _capture(self, page: Page, action: Callable,
+                 timeout_ms: int = 15000) -> List[dict]:
+        """执行动作（goto/click），确定性等待并捕获 search-pc 响应
+
+        Returns:
+            解析后的 job 列表，超时或无数据时返回 []
+        """
+        self.limiter.acquire()
+        try:
+            with page.expect_response(_is_search_api, timeout=timeout_ms) as info:
+                action()
+            resp = info.value
+            text = resp.text()
+            if not text:
+                return []
+            data = json.loads(text)
+            return _parse_search_json(data)
+        except PlaywrightTimeoutError:
+            self.log("  ⚠ expect_response 超时", level="debug")
+            return []
+        except Exception as e:
+            self.log(f"  ⚠ _capture 异常: {e}", level="debug")
+            return []
+
+    # ── 点击"下一页" ──
+
+    def _click_next(self, page: Page, _keyword: str, _city: str,
+                    _page_num: int) -> List[dict]:
+        """滚动 + 定位翻页按钮 + 点击 + 捕获响应
+
+        Returns:
+            下一页的数据列表，停止翻页时返回 []
+        """
+        # 1. 滚动到底，触发分页控件渲染
+        page.mouse.wheel(0, 20000)
+        time.sleep(random.uniform(0.4, 0.9))
+
+        # 2. 定位"下一页"按钮
+        btn = None
+        for sel in NEXT_SELECTORS:
+            try:
+                cand = page.wait_for_selector(sel, timeout=3000)
+                if cand and cand.is_visible():
+                    btn = cand
+                    break
+            except Exception:
+                continue
+
+        if btn is None:
+            self.log(f"  ⚠ 未找到翻页按钮", level="debug")
+            return []
+
+        # 3. 滚动入视口
+        try:
+            btn.scroll_into_view_if_needed()
+        except Exception:
+            pass
+
+        # 4. 判断是否可点击（末页会 disabled）
+        try:
+            if not btn.is_enabled():
+                self.log("  翻页按钮已 disabled，到达末页", level="debug")
+                return []
+        except Exception:
+            return []
+
+        # 5. 点击并捕获响应
+        time.sleep(random.uniform(0.5, 1.2))
+        return self._capture(page, lambda: btn.click())
+
+
+# ── JSON 解析（复用旧逻辑） ──
+
+def _parse_search_json(data: dict) -> List[dict]:
+    """解析 51job search-pc API 返回的 JSON"""
+    if not isinstance(data, dict):
         return []
 
     resultbody = data.get("resultbody", {}) or {}
-    request_id = resultbody.get("requestId", "") or resultbody.get("job", {}).get("requestId", "")
+    request_id = (resultbody.get("requestId", "")
+                  or resultbody.get("job", {}).get("requestId", ""))
 
     items = None
     for path in (["resultbody", "job", "items"], ["resultbody", "items"],
@@ -225,7 +283,7 @@ def _parse_search_json(text: str, source: str = "wuyou") -> List[dict]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        job = {"source": source, "_request_id": request_id}
+        job = {"source": "wuyou", "_request_id": request_id}
         for std_key, aliases in FIELD_MAP.items():
             for alias in aliases:
                 val = item.get(alias)

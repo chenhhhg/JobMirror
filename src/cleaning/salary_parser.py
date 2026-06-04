@@ -84,9 +84,17 @@ def parse_salary(salary_raw: str) -> Tuple[Optional[float], Optional[float]]:
         return float(m.group(1)), float(m.group(2))
 
     # "1.3-1.5万"（万范围，默认月薪），如 1.3-1.5万 → 13K-15K
+    # "15-25万"（数值 > 10 时视为年薪），如 15-25万 → 12.5K-20.8K
     m = PATTERN_W_RANGE.search(salary_raw)
     if m:
-        return float(m.group(1)) * 10, float(m.group(2)) * 10
+        min_wan = float(m.group(1))
+        max_wan = float(m.group(2))
+        if '年' in salary_raw or min_wan > 10 and max_wan > 10:
+            # 如 "15-25万"，实际为年薪，÷12 得月薪K
+            return round(min_wan * 10 / 12, 1), round(max_wan * 10 / 12, 1)
+        else:
+            # 如 "1.3-1.5万"，月薪
+            return float(m.group(1)) * 10, float(m.group(2)) * 10
 
     # "10K" 单值
     m = PATTERN_K_SINGLE.search(salary_raw)

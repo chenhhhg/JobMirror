@@ -29,9 +29,10 @@ def normalize_city(city_raw: str) -> str:
         return "未知"
 
     city = city_raw.strip()
-    # 去掉 · 后的区/县后缀
-    if "·" in city:
-        city = city.split("·")[0].strip()
+    # 去掉 · 或 - 后的区/县后缀
+    for sep in ("·", "-"):
+        if sep in city:
+            city = city.split(sep)[0].strip()
 
     # 如果结果在白名单中，直接返回
     if city in TARGET_CITIES:

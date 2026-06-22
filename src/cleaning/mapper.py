@@ -106,4 +106,6 @@ def map_industry(industry_raw: str) -> str:
         for kw in keywords:
             if kw.lower() in text:
                 return category
-    return "其他"
+    if '已上市' in industry_raw:
+        return "民营"
+    return industry_raw

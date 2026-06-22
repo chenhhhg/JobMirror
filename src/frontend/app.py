@@ -45,6 +45,28 @@ st.markdown("""
     * { font-family: 'Inter', 'Noto Sans SC', -apple-system, sans-serif; }
 
     .main > div { padding: 0 2rem; }
+    .main .block-container,
+    .main .block-container p,
+    .main .block-container li,
+    .main .block-container label,
+    .main .block-container span,
+    .main .block-container div,
+    .main .block-container strong {
+        color: #1E293B;
+    }
+    .main .block-container [data-baseweb="select"] > div {
+        background: #FFFFFF;
+        color: #1E293B;
+        border: 1px solid #E2E8F0;
+    }
+    .main .block-container [data-baseweb="tag"] {
+        background: #EEF2FF !important;
+        color: #3730A3 !important;
+        border: 1px solid #C7D2FE !important;
+    }
+    .main .block-container [data-baseweb="tag"] * {
+        color: #3730A3 !important;
+    }
 
     h1, h2, h3 { color: #1A1A2E; font-weight: 600; letter-spacing: -0.01em; }
     h1 { font-size: 1.75rem; }
@@ -96,43 +118,36 @@ st.markdown("""
         margin-top: 0.25rem;
     }
 
-    /* ── 导航 radio ── */
-    div[data-testid="stRadio"] > div {
-        gap: 0.15rem;
-        flex-direction: column;
+    /* ── 侧边栏导航按钮 ── */
+    section[data-testid="stSidebar"] div.stButton > button {
+        width: 100%;
+        background: transparent;
+        border: 1px solid rgba(255,255,255,0.08);
+        color: #94A3B8;
+        border-radius: 10px;
+        padding: 0.55rem 1rem;
+        text-align: left;
+        font-size: 0.85rem;
+        font-weight: 500;
+        transition: all 0.2s ease;
+        margin-bottom: 0.25rem;
     }
-    div[data-testid="stRadio"] label {
-        display: flex !important;
-        width: 100% !important;
-        background: transparent !important;
-        border: 1px solid rgba(255,255,255,0.08) !important;
-        border-radius: 10px !important;
-        padding: 0.55rem 1rem !important;
-        color: #94A3B8 !important;
-        font-size: 0.85rem !important;
-        font-weight: 500 !important;
-        transition: all 0.2s ease !important;
-        margin-bottom: 0.15rem !important;
-        cursor: pointer !important;
-        box-sizing: border-box !important;
-    }
-    div[data-testid="stRadio"] label:hover {
-        background: rgba(99, 102, 241, 0.2) !important;
-        border-color: rgba(99, 102, 241, 0.4) !important;
-        color: #E2E8F0 !important;
+    section[data-testid="stSidebar"] div.stButton > button:hover {
+        background: rgba(99, 102, 241, 0.2);
+        border-color: rgba(99, 102, 241, 0.4);
+        color: #E2E8F0;
         transform: translateX(2px);
     }
-    /* 隐藏 radio 圆点 */
-    div[data-testid="stRadio"] input[type="radio"] {
-        display: none !important;
-    }
-    /* 选中态 - 利用 aria-checked（Streamlit 使用此属性标记选中项） */
-    div[data-testid="stRadio"] label[aria-checked="true"] {
-        background: rgba(99, 102, 241, 0.25) !important;
-        border-color: rgba(99, 102, 241, 0.5) !important;
-        border-left: 3px solid #818CF8 !important;
-        color: #E2E8F0 !important;
-        font-weight: 600 !important;
+    section[data-testid="stSidebar"] .nav-active {
+        background: rgba(99, 102, 241, 0.25);
+        border: 1px solid rgba(99, 102, 241, 0.5);
+        border-left: 3px solid #818CF8;
+        color: #E2E8F0;
+        border-radius: 10px;
+        padding: 0.55rem 1rem;
+        margin-bottom: 0.25rem;
+        font-size: 0.85rem;
+        font-weight: 600;
     }
 
     /* ── 卡片 ── */
@@ -255,6 +270,8 @@ from src.frontend.views.dashboard import render_dashboard
 from src.frontend.views.analysis import render_analysis
 from src.frontend.views.skill import render_skill_network
 from src.frontend.views.evaluator import render_evaluator
+from src.frontend.views.report import render_report
+from src.frontend.views.offer_compare import render_offer_compare
 
 # ── 侧边栏 ───────────────────
 with st.sidebar:
@@ -268,21 +285,21 @@ with st.sidebar:
         ("analysis", "📈  多维分析"),
         ("skill_network", "🔗  技能网络"),
         ("evaluator", "💰  薪资评估器"),
+        ("report", "🧾 职业画像报告"),
+        ("offer_compare", "🧮 Offer 对比器"),
     ]
     NAV_KEYS = [p for p, _ in NAV_ITEMS]
     NAV_MAP = dict(NAV_ITEMS)
 
     current_page = st.session_state.get("app.page", "dashboard")
-    current_idx = NAV_KEYS.index(current_page) if current_page in NAV_KEYS else 0
-    selected = st.radio(
-        "导航菜单",
-        options=NAV_KEYS,
-        format_func=lambda x: NAV_MAP.get(x, x),
-        index=current_idx,
-        key="nav_radio",
-        label_visibility="collapsed",
-    )
-    st.session_state["app.page"] = selected
+    for page_key in NAV_KEYS:
+        is_active = page_key == current_page
+        if is_active:
+            st.markdown(f"<div class='nav-active'>{NAV_MAP[page_key]}</div>", unsafe_allow_html=True)
+        else:
+            if st.button(NAV_MAP[page_key], key=f"nav_btn_{page_key}", use_container_width=True):
+                st.session_state["app.page"] = page_key
+                st.rerun()
 
     st.markdown("---")
     st.markdown(
@@ -302,3 +319,7 @@ elif current_page == "skill_network":
     render_skill_network()
 elif current_page == "evaluator":
     render_evaluator()
+elif current_page == "report":
+    render_report()
+elif current_page == "offer_compare":
+    render_offer_compare()

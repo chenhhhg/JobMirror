@@ -1,16 +1,11 @@
-"""多维分析页面 — 可插拔分析模块中心
-
-核心流程:
-  1. 首屏请求 /analysis/modules → 获取可用模块列表
-  2. 用户勾选想看的模块
-  3. 对每个选中模块调 /analysis/{module_name}?city=&exp_...=
-  4. 按模块名匹配图表组件渲染
-"""
+"""多维分析页面 — 可插拔分析模块中心"""
 
 import streamlit as st
 import pandas as pd
+from datetime import datetime
 from src.frontend.services.api_client import get, health_check
 from src.frontend.components.ui import page_header, api_not_ready, subtitle, state_error
+from src.frontend.services import state
 
 
 # ── 模块名 → 图表组件映射 ─────────────────
@@ -102,20 +97,50 @@ def render_analysis():
     # ── 筛选面板 ──
     cities = get("/dashboard/city-heatmap", ttl=300)
     city_options = ["全部"] + sorted([c["city"] for c in cities]) if cities else ["全部"]
+    module_names = [m["name"] for m in modules] if modules else []
+    default_modules = [m for m in ["city_salary", "experience_value"] if m in module_names]
+
+    saved_params = state.get(state.ANALYSIS_PARAMS) or {}
+    saved_modules = state.get(state.ANALYSIS_SELECTED) or default_modules
+    if not saved_modules:
+        saved_modules = default_modules
+
+    exp_min_default = int(saved_params.get("exp_min", 0) or 0)
+    exp_max_default = int(saved_params.get("exp_max", 20) or 20)
+    exp_min_default = max(0, min(exp_min_default, 20))
+    exp_max_default = max(exp_min_default, min(exp_max_default, 20))
+    saved_city = saved_params.get("city", "全部")
+    if saved_city not in city_options:
+        saved_city = "全部"
+    edu_reverse = {None: "全部", 2: "大专", 3: "本科", 4: "硕士"}
+    saved_edu = edu_reverse.get(saved_params.get("education"), "本科")
 
     st.markdown('<div class="filter-panel">', unsafe_allow_html=True)
-    col1, col2, col3 = st.columns([1, 1, 1])
+    col1, col2, col3, col4 = st.columns([1, 1, 1, 1])
     with col1:
-        selected_city = st.selectbox("🏙️ 城市", city_options, key="analysis_city")
+        selected_city = st.selectbox(
+            "🏙️ 城市",
+            city_options,
+            index=city_options.index(saved_city),
+            key="analysis_city_widget",
+        )
     with col2:
-        exp_range = st.slider("📅 经验年数", 0, 20, (0, 20), key="analysis_exp")
+        exp_range = st.slider(
+            "📅 经验年数",
+            0,
+            20,
+            (exp_min_default, exp_max_default),
+            key="analysis_exp_widget",
+        )
     with col3:
         edu_map = {"全部": None, "大专": 2, "本科": 3, "硕士": 4}
         edu_labels = list(edu_map.keys())
-        edu_label = st.selectbox("🎓 学历要求", edu_labels, index=2, key="analysis_edu")
-
-    # 模块选择
-    module_names = [m["name"] for m in modules] if modules else []
+        edu_label = st.selectbox(
+            "🎓 学历要求",
+            edu_labels,
+            index=edu_labels.index(saved_edu),
+            key="analysis_edu_widget",
+        )
 
     # 模块名 → 可读标题映射
     MODULE_TITLES = {
@@ -129,23 +154,45 @@ def render_analysis():
     selected_modules = st.multiselect(
         "📦 选择分析模块",
         options=module_names,
-        default=module_names,
+        default=saved_modules,
         format_func=lambda x: MODULE_TITLES.get(x, x),
-        key="analysis_modules_select",
+        key="analysis_modules_widget",
     )
+    with col4:
+        st.markdown("<br>", unsafe_allow_html=True)
+        apply_clicked = st.button("🔄 应用筛选", type="primary", use_container_width=True)
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # ── 构建请求参数 ──
-    params = {
+    live_params = {
         "city": selected_city if selected_city != "全部" else None,
         "exp_min": exp_range[0] if exp_range[0] > 0 else None,
         "exp_max": exp_range[1] if exp_range[1] < 20 else None,
         "education": edu_map[edu_label],
     }
-    params = {k: v for k, v in params.items() if v is not None}
+    live_params = {k: v for k, v in live_params.items() if v is not None}
+
+    if apply_clicked:
+        state.set(state.ANALYSIS_PARAMS, live_params)
+        state.set(state.ANALYSIS_SELECTED, selected_modules or default_modules)
+        state.set(state.ANALYSIS_LAST_APPLY, datetime.now().strftime("%H:%M:%S"))
+        st.rerun()
+
+    params = state.get(state.ANALYSIS_PARAMS) or {}
+    enabled_modules = state.get(state.ANALYSIS_SELECTED) or default_modules
+    last_apply = state.get(state.ANALYSIS_LAST_APPLY)
+    if not enabled_modules:
+        st.info("💡 请至少选择一个分析模块")
+        return
+
+    st.caption(
+        f"当前已应用筛选：city={params.get('city', '全部')}，"
+        f"exp={params.get('exp_min', 0)}-{params.get('exp_max', 20)}，"
+        f"education={params.get('education', '全部')}。"
+        f"{' 应用时间: ' + last_apply if last_apply else ''}"
+    )
 
     # ── 渲染每个选中模块 ──
-    for mod_name in selected_modules:
+    for mod_name in enabled_modules:
         mod_title = MODULE_TITLES.get(mod_name, mod_name)
         st.markdown(f"### {mod_title}")
 

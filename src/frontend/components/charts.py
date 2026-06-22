@@ -32,6 +32,7 @@ THEME_LAYOUT = dict(
     margin=dict(l=40, r=20, t=30, b=40),
     hovermode="closest",
     colorway=COLOR_SEQUENCE,
+    template="plotly_white",
 )
 
 
@@ -40,10 +41,14 @@ def apply_axis_theme(fig: go.Figure) -> go.Figure:
     fig.update_xaxes(
         showgrid=True, gridcolor="#EEEEEE", gridwidth=1,
         zeroline=False, title_font_size=13,
+        tickfont=dict(color=COLORS["text"], size=12),
+        title_font=dict(color=COLORS["text"], size=13),
     )
     fig.update_yaxes(
         showgrid=True, gridcolor="#EEEEEE", gridwidth=1,
         zeroline=False, title_font_size=13,
+        tickfont=dict(color=COLORS["text"], size=12),
+        title_font=dict(color=COLORS["text"], size=13),
     )
     return fig
 

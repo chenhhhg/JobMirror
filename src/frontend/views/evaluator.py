@@ -4,6 +4,7 @@ import streamlit as st
 import pandas as pd
 from src.frontend.services.api_client import get, post
 from src.frontend.components.ui import page_header, metric_card
+from src.frontend.services import state
 
 
 def render_evaluator():
@@ -36,7 +37,7 @@ def render_evaluator():
         evaluate = st.button("🚀 开始评估", use_container_width=True, type="primary")
 
     with col2:
-        if not evaluate and "eval_result" not in st.session_state:
+        if not evaluate and state.get(state.EVAL_RESULT) is None:
             st.markdown(
                 '<div class="card" style="text-align:center;padding:4rem;">'
                 '<p style="color:#8D99AE;font-size:1.2rem;">👈 填写左侧信息后点击评估</p></div>',
@@ -50,12 +51,19 @@ def render_evaluator():
                 "skills": selected_skills,
             })
             if result:
-                st.session_state.eval_result = result
+                state.set(state.EVAL_RESULT, result)
+                state.set(state.EVAL_INPUT, {
+                    "city": city,
+                    "title": title,
+                    "experience_years": exp_years,
+                    "education_level": edu_level,
+                    "skills": selected_skills,
+                })
             else:
                 st.error("评估服务暂时不可用，请稍后重试")
-                st.session_state.eval_result = None
+                state.set(state.EVAL_RESULT, None)
 
-        result = st.session_state.get("eval_result")
+        result = state.get(state.EVAL_RESULT)
         if result:
             prediction = result.get("prediction", {})
             market = result.get("market_position", {})
@@ -103,6 +111,15 @@ def render_evaluator():
                 sdf = sdf.rename(columns=col_map)
                 sdf = sdf[[c for c in col_map.values() if c in sdf.columns]]
                 st.dataframe(sdf, use_container_width=True, hide_index=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button("🧾 生成职业画像报告", type="primary", use_container_width=True):
+                state.set(state.REPORT_INPUT, {
+                    "result": result,
+                    "input": state.get(state.EVAL_INPUT) or {},
+                })
+                state.set(state.PAGE, "report")
+                st.rerun()
 
 
 @st.cache_data(ttl=300)

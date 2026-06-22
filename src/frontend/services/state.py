@@ -13,6 +13,9 @@ ANALYSIS_SELECTED = "analysis.selected_modules"
 EVAL_RESULT = "eval.result"
 EVAL_INPUT = "eval.input"
 SKILL_SIMULATE = "skill.simulate_results"
+REPORT_INPUT = "report.input"
+OFFER_LIST = "offer.list"
+ANALYSIS_LAST_APPLY = "analysis.last_apply_at"
 
 _DEFAULTS = {
     PAGE: "dashboard",
@@ -21,6 +24,9 @@ _DEFAULTS = {
     EVAL_RESULT: None,
     EVAL_INPUT: {},
     SKILL_SIMULATE: None,
+    REPORT_INPUT: None,
+    OFFER_LIST: [],
+    ANALYSIS_LAST_APPLY: None,
 }
 
 

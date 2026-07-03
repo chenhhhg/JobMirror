@@ -3,6 +3,7 @@
 经验-薪资曲线（多项式回归/Lowess 拟合），学历等级边际效应。
 """
 
+import math
 import pandas as pd
 import numpy as np
 from typing import Any, Dict, List
@@ -57,6 +58,12 @@ class ExperienceValueAnalyzer(BaseAnalyzer):
         else:
             experience_curve = []
 
+        # ── 在 dict 层面替换 NaN 为 None，确保 JSON 可序列化 ──
+        for rec in experience_curve:
+            for k, v in list(rec.items()):
+                if isinstance(v, float) and math.isnan(v):
+                    rec[k] = None
+
         # ── 学历边际效应 ──
         edu_df = df.dropna(subset=["education_level"])
         EDU_LABELS = {5: "博士", 4: "硕士", 3: "本科", 2: "大专", 1: "高中"}
@@ -88,6 +95,12 @@ class ExperienceValueAnalyzer(BaseAnalyzer):
             education_marginal = edu_stats.to_dict("records")
         else:
             education_marginal = []
+
+        # ── 在 dict 层面替换 NaN 为 None ──
+        for rec in education_marginal:
+            for k, v in list(rec.items()):
+                if isinstance(v, float) and math.isnan(v):
+                    rec[k] = None
 
         return {
             "experience_curve": experience_curve,

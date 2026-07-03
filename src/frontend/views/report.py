@@ -145,6 +145,6 @@ def render_report():
         st.dataframe(sdf[keep_cols], use_container_width=True, hide_index=True)
 
     st.markdown("### 📌 报告摘要文本")
-    st.code(_report_text(input_data, result, plan), language="text")
+    st.markdown(_report_text(input_data, result, plan))
     st.caption("说明：技能增益为统计估算值，非个体薪资承诺。")
 

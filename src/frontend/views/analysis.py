@@ -17,8 +17,8 @@ def _render_module(module_name: str, result: dict, total: int):
         data = result.get("city_rankings", [])
         if data:
             subtitle(f"各城市薪资中位数排名（共 {total} 条记录）")
-            fig = bar_chart(data, x_field="city", y_field="median_salary",
-                            title="城市薪资排名", y_label="月薪中位数 (K)")
+            from src.frontend.components.charts import city_heatmap
+            fig = city_heatmap(data)
             st.plotly_chart(fig, width='stretch')
 
     elif module_name == "experience_value":
@@ -55,10 +55,17 @@ def _render_module(module_name: str, result: dict, total: int):
         data = result.get("city_job_competition", [])
         if data:
             subtitle("不同城市岗位的竞争激烈程度（R 值越高竞争越激烈）")
-            for item in data[:10]:
+            cities = []
+            for item in data:
+                if len(cities) >= 10:
+                    break
+                if item['city'] == '未知' or item['city'] in cities:
+                    continue
+                cities.append(item['city'])
+                r_display = f"{item['R']:.2f}" if item['R'] is not None else "N/A"
                 st.markdown(
                     f"- **{item['city']}** | {item['title']} | "
-                    f"竞争度: {item['supply_level']} | R={item['R']:.2f}")
+                    f"竞争度: {item['supply_level']} | R={r_display}")
             with st.expander("查看完整竞争度排行"):
                 df = pd.DataFrame(data)
                 st.dataframe(df, use_container_width=True, hide_index=True)

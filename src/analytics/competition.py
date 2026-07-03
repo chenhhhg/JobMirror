@@ -4,6 +4,7 @@
 对外展示为"市场供给充裕度"，附带解释说明。
 """
 
+import math
 import pandas as pd
 from typing import Any, Dict, List
 
@@ -63,25 +64,35 @@ class CompetitionAnalyzer(BaseAnalyzer):
 
         # 合并计算 R 值
         city_job = city_job.merge(national, on="title")
-        city_job["R"] = (city_job["city_share"] / city_job["national_share"]).round(2)
+        # 安全除法：national_share 为 0 时 R 为 inf
+        city_job["R"] = (
+            city_job["city_share"] / city_job["national_share"].replace(0, float("nan"))
+        )
+        # 替换 NaN / Inf 为 NaN（pandas round 后仍是 NaN）
+        city_job["R"] = city_job["R"].round(2)
 
-        # 分级
+        # 分级（NaN-safe）
         def classify(r: float) -> dict:
+            if not isinstance(r, (int, float)) or math.isnan(r) or math.isinf(r):
+                return {"level": "未知", "description": "数据不足以计算竞争度指数"}
             for lo, hi, label, desc in R_THRESHOLDS:
                 if lo <= r < hi:
                     return {"level": label, "description": desc}
-            return {"level": "未知", "description": ""}
+            return {"level": "未知", "description": "R 值超出分级范围"}
 
         results = []
         for _, row in city_job.iterrows():
-            cls = classify(row["R"])
+            r_val = row["R"]
+            cls = classify(r_val)
+            # NaN→None 确保 JSON 可序列化
+            safe_r = None if (isinstance(r_val, float) and math.isnan(r_val)) else r_val
             results.append({
                 "city": row["city"],
                 "title": row["title"],
                 "count": int(row["count"]),
                 "city_share": round(row["city_share"], 4),
                 "national_share": round(row["national_share"], 4),
-                "R": row["R"],
+                "R": safe_r,
                 "supply_level": cls["level"],
                 "detail": cls["description"],
             })

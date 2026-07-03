@@ -222,8 +222,8 @@ class TestMapper:
         assert map_industry(raw) == expected_category
 
     def test_map_industry_unknown(self):
-        """未覆盖行业返回'其他'"""
-        assert map_industry("航空航天") == "其他"
+        """未覆盖行业：空/None 返回'其他'，未知原文返回自身"""
+        assert map_industry("航空航天") == "航空航天"  # 未匹配返回原文
         assert map_industry("") == "其他"
         assert map_industry(None) == "其他"
 

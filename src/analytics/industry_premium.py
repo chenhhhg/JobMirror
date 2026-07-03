@@ -3,6 +3,7 @@
 按行业、公司规模、融资阶段分组，计算平均薪资与分布。
 """
 
+import math
 import pandas as pd
 from typing import Any, Dict, List
 
@@ -45,7 +46,13 @@ class IndustryPremiumAnalyzer(BaseAnalyzer):
             )
             stats.columns = ["group", "count", "median_salary", "mean_salary", "std_salary", "min_salary", "max_salary"]
             stats["count"] = stats["count"].astype(int)
-            return stats.to_dict("records")
+            # 在 dict 层面替换 NaN 为 None，确保 JSON 可序列化
+            records = stats.to_dict("records")
+            for r in records:
+                for k, v in r.items():
+                    if isinstance(v, float) and math.isnan(v):
+                        r[k] = None
+            return records
 
         return {
             "by_industry": _group_stats("industry"),

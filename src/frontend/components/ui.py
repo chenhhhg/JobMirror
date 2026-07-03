@@ -9,7 +9,7 @@ import streamlit as st
 def subtitle(text: str):
     """图表下方的说明文字"""
     st.markdown(
-        f'<p style="color:#64748B;font-size:0.8rem;margin-top:-0.3rem;margin-bottom:0.8rem;">{text}</p>',
+        f'<p style="color:#475569;font-size:0.8rem;margin-top:-0.3rem;margin-bottom:0.8rem;">{text}</p>',
         unsafe_allow_html=True,
     )
 
@@ -50,7 +50,7 @@ def page_header(title: str, description: str):
     """统一的页面标题区域"""
     st.markdown(f"<h1 style='margin-bottom: 0.3rem;'>{title}</h1>", unsafe_allow_html=True)
     st.markdown(
-        f"<p style='color: #94A3B8; font-size: 0.9rem; margin-bottom: 1.2rem;'>{description}</p>",
+        f"<p style='color: #475569; font-size: 0.9rem; margin-bottom: 1.2rem;'>{description}</p>",
         unsafe_allow_html=True,
     )
 
@@ -72,11 +72,11 @@ def metric_card(label: str, value, unit: str = "", description: str = ""):
     """统一的指标卡片 HTML"""
     formatted = f"{value:,.0f}" if isinstance(value, (int, float)) and 1000 <= abs(value) <= 999999 else str(
         value)
-    desc_html = f'<div style="font-size:0.7rem;color:#94A3B8;margin-top:0.15rem;">{description}</div>' if description else ""
+    desc_html = f'<div style="font-size:0.7rem;color:#475569;margin-top:0.15rem;">{description}</div>' if description else ""
     st.markdown(
         f'<div class="metric-card">'
         f'<div class="label">{label}</div>'
-        f'<div class="value">{formatted}<span style="font-size:0.9rem;color:#64748B;"> {unit}</span></div>'
+        f'<div class="value">{formatted}<span style="font-size:0.9rem;color:#475569;"> {unit}</span></div>'
         f'{desc_html}'
         f'</div>',
         unsafe_allow_html=True,
